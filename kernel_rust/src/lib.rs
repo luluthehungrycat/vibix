@@ -205,6 +205,12 @@ pub extern "C" fn kernel_main() -> ! {
     // Create the init process
     let init_pid = process::spawn_init(&mut pmm);
     serial.writestrs(&["VIBIX: Created PID 1 (init).\n"]);
+    #[cfg(feature = "debug")]
+    {
+        // Needs a real process for the ownership cases; runs before the
+        // scheduler starts and restores everything it changes.
+        vfs::tty::self_test_ctrlc(&mut serial, init_pid);
+    }
 
     // Start the scheduler — never returns
     serial.writestrs(&["VIBIX: Starting scheduler...\n"]);

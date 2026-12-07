@@ -13,11 +13,21 @@
 //
 //   pipe_close() decrements the PipeBuf refcount and frees the vnode.
 //   When refcount reaches 0, the PipeBuf is also freed.
+//
+// Blocking contract (see SYSCALL.md, "Blocking calls"):
+//   read  — data available: copy it. Empty with the write end still open:
+//           block the caller and return -EAGAIN; the caller retries after the
+//           wakeup. Empty with the write end closed: return 0 (end of file).
+//   write — read end closed: raise SIGPIPE and return -EPIPE. Full: block and
+//           return -EAGAIN. Otherwise copy as much as fits (short write).
+// Each end is closed exactly once, when its last descriptor goes away (the
+// OFT entry is shared across fork and dup), so "end closed" means no process
+// holds that end any more. Every state change wakes all sleepers on the pipe.
 //==============================================================================
 
 use core::mem;
 use core::ptr;
-use crate::vfs::{Vnode, VnodeOps, V_CHR, ENOMEM, EINVAL, EMFILE, ESPIPE};
+use crate::vfs::{Vnode, VnodeOps, V_CHR, ENOMEM, EINVAL, EMFILE, ESPIPE, EAGAIN, EPIPE};
 use crate::vfs::open_file;
 
 //==============================================================================
@@ -45,6 +55,16 @@ struct PipeBuf {
     write_off: usize,
     /// Reference count: starts at 2 (read + write), freed when 0.
     refcount: u32,
+    /// The read end has not been closed yet.
+    reader_open: bool,
+    /// The write end has not been closed yet.
+    writer_open: bool,
+}
+
+/// Wait-channel identity shared by both ends of one pipe.
+#[inline]
+fn channel(pb: *mut PipeBuf) -> u64 {
+    pb as u64
 }
 
 //==============================================================================
@@ -81,37 +101,59 @@ static PIPE_WRITE_OPS: VnodeOps = VnodeOps {
 
 /// Read from a pipe (ring buffer dequeue).
 ///
-/// Returns the number of bytes read, or 0 if the buffer is empty.
+/// Returns the number of bytes read, 0 at end of file (empty and no writer
+/// left), or -EAGAIN after blocking the caller until a writer acts.
 unsafe fn pipe_read(vnode: *mut Vnode, buf: *mut u8, len: usize, _offset: &mut u64) -> isize {
     let pb = (*vnode).data as *mut PipeBuf;
     let avail = (*pb).write_off.wrapping_sub((*pb).read_off);
     if avail == 0 {
-        return 0; // empty
+        if !(*pb).writer_open {
+            return 0; // end of file
+        }
+        crate::process::block_current_on(channel(pb));
+        return -(EAGAIN as isize);
     }
     let to_read = len.min(avail);
     for i in 0..to_read {
         *buf.add(i) = (*pb).buf[(*pb).read_off % PIPE_BUF_SIZE];
         (*pb).read_off = (*pb).read_off.wrapping_add(1);
     }
+    // Space was freed: let a blocked writer continue.
+    crate::process::wake_channel(channel(pb));
     to_read as isize
 }
 
 /// Write to a pipe (ring buffer enqueue).
 ///
-/// Returns the number of bytes written, or 0 if the buffer is full.
+/// Returns the number of bytes written (possibly short), -EPIPE (with SIGPIPE
+/// raised) when no reader is left, or -EAGAIN after blocking the caller
+/// because the buffer is full.
 unsafe fn pipe_write(vnode: *mut Vnode, buf: *const u8, len: usize, _offset: &mut u64) -> isize {
     let pb = (*vnode).data as *mut PipeBuf;
+    if !(*pb).reader_open {
+        let pid = crate::process::current_pid();
+        if let Some(proc) = crate::process::process_mut_if(pid) {
+            proc.sig_pending |= 1 << crate::signal::SIGPIPE;
+        }
+        // Return through the scheduler so the signal is delivered before
+        // the writer runs again, as on syscall exit in Unix.
+        core::ptr::write_volatile(&raw mut crate::process::should_schedule, 1);
+        return -(EPIPE as isize);
+    }
     let used = (*pb).write_off.wrapping_sub((*pb).read_off);
     // Keep one byte empty to distinguish a full buffer from an empty one.
     let space = PIPE_BUF_SIZE - 1 - used;
     if space == 0 {
-        return 0; // full
+        crate::process::block_current_on(channel(pb));
+        return -(EAGAIN as isize);
     }
     let to_write = len.min(space);
     for i in 0..to_write {
         (*pb).buf[(*pb).write_off % PIPE_BUF_SIZE] = *buf.add(i);
         (*pb).write_off = (*pb).write_off.wrapping_add(1);
     }
+    // Data arrived: let a blocked reader continue.
+    crate::process::wake_channel(channel(pb));
     to_write as isize
 }
 
@@ -127,6 +169,14 @@ unsafe fn pipe_write(vnode: *mut Vnode, buf: *const u8, len: usize, _offset: &mu
 /// (no further access to the vnode pointer).
 unsafe fn pipe_close(vnode: *mut Vnode) -> i32 {
     let pb = (*vnode).data as *mut PipeBuf;
+    if core::ptr::eq((*vnode).ops, core::ptr::addr_of!(PIPE_READ_OPS)) {
+        (*pb).reader_open = false;
+    } else {
+        (*pb).writer_open = false;
+    }
+    // A reader waiting for data now sees end of file; a writer waiting for
+    // space now sees EPIPE.
+    crate::process::wake_channel(channel(pb));
     (*pb).refcount = (*pb).refcount.wrapping_sub(1);
     let need_free_pb = (*pb).refcount == 0;
     // Free the dynamically-allocated vnode itself.
@@ -172,6 +222,8 @@ pub fn sys_pipe(pipefd: u64) -> i64 {
         ptr::write_bytes(pb_ptr, 0, mem::size_of::<PipeBuf>());
         let pb = pb_ptr as *mut PipeBuf;
         (*pb).refcount = 2;
+        (*pb).reader_open = true;
+        (*pb).writer_open = true;
 
         //==========================================================================
         // 2. Allocate the read-end Vnode

@@ -32,6 +32,8 @@ pub const SIGINT: u64   = 2;
 pub const SIGKILL: u64  = 9;
 pub const SIGUSR1: u64  = 10;
 pub const SIGUSR2: u64  = 12;
+/// Write to a pipe with no reader left. Default action: terminate (141).
+pub const SIGPIPE: u64  = 13;
 
 /// Number of signal slots in the sigactions array.
 pub const NUM_SIGS: usize = 32;
@@ -154,7 +156,7 @@ pub fn check_signals_syscall(pid: u64) -> SignalResult {
 
         if action.handler == SIG_DFL {
             match sig {
-                SIGKILL | SIGINT | SIGUSR1 | SIGUSR2 => {
+                SIGKILL | SIGINT | SIGUSR1 | SIGUSR2 | SIGPIPE => {
                     proc.sig_pending &= !(1 << sig);
                     crate::process::mark_zombie(pid, 128 + sig);
                     return SignalResult::Terminated;
@@ -229,7 +231,7 @@ pub fn deliver_pending_signals(pid: u64, krsp: u64, killed: &mut bool) -> u64 {
 
         if action.handler == SIG_DFL {
             match sig {
-                SIGKILL | SIGINT | SIGUSR1 | SIGUSR2 => {
+                SIGKILL | SIGINT | SIGUSR1 | SIGUSR2 | SIGPIPE => {
                     proc.sig_pending &= !(1 << sig);
                     crate::process::mark_zombie(pid, 128 + sig);
                     *killed = true;

@@ -34,6 +34,11 @@ pub const O_WRONLY: u32 = 1;
 pub const O_RDWR:   u32 = 2;
 pub const O_CREAT:  u32 = 0x0200;
 pub const O_TRUNC:  u32 = 0x0400;
+/// Append writes. Accepted and ignored: every writable vnode today is a
+/// device without a file position.
+pub const O_APPEND: u32 = 0x0008;
+/// Mask of the access-mode bits (O_RDONLY / O_WRONLY / O_RDWR).
+pub const O_ACCMODE: u32 = 0x0003;
 
 //==============================================================================
 // Limits
@@ -64,6 +69,10 @@ pub const ESPIPE:  i32 = 29;
 pub const EROFS:   i32 = 30;
 pub const ENAMETOOLONG: i32 = 36;
 pub const ENOTTY:  i32 = 25;
+pub const EPERM:   i32 = 1;
+pub const EAGAIN:  i32 = 11;
+pub const EISDIR:  i32 = 21;
+pub const EPIPE:   i32 = 32;
 
 //==============================================================================
 // Vnode operation function-pointer types
@@ -488,11 +497,25 @@ fn sys_open(path: u64, flags: u64, mode: u64, _arg4: u64) -> u64 {
         let path_len = buf.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
         let path_slice = &buf[..path_len];
 
-        // 3. Resolve path to vnode
+        // 3. Resolve path to vnode. No mounted file system can create files
+        //    yet, so O_CREAT for a missing path reports a read-only file
+        //    system instead of a misleading "not found".
         let vnode = match vfs_resolve(path_slice) {
             Ok(vn) => vn,
+            Err(ENOENT) if flags as u32 & O_CREAT != 0 => return (-EROFS as i64) as u64,
             Err(e) => return (-e as i64) as u64,
         };
+
+        // 3b. Opening for writing needs a writable vnode: directories give
+        //     EISDIR, vnodes without a write op (initramfs files) EROFS.
+        if flags as u32 & O_ACCMODE != O_RDONLY {
+            if vnode.mode & V_DIR == V_DIR {
+                return (-EISDIR as i64) as u64;
+            }
+            if (*vnode.ops).write.is_none() {
+                return (-EROFS as i64) as u64;
+            }
+        }
 
         // 4. Call vnode open op if present
         if let Some(open_fn) = (*vnode.ops).open {

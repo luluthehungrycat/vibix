@@ -123,33 +123,35 @@ impl PmmAllocator {
     /// Allocate `count` consecutive 4 KB pages.
     /// Returns the base pointer, or null if unavailable.
     /// Pages are guaranteed contiguous in the physical address space.
+    ///
+    /// First fit over the bitmap: the lowest run of `count` free pages wins.
+    /// Single pages freed by exec and reaping leave holes low in memory, so
+    /// the run must be searched for; taking the lowest free page and hoping
+    /// its neighbours are free fails as soon as memory is fragmented.
     pub fn alloc_pages(&mut self, count: usize) -> *mut u8 {
         if count == 0 {
             return core::ptr::null_mut();
         }
-        // Allocate the first page.
-        let first = self.alloc();
-        if first.is_null() {
-            return core::ptr::null_mut();
-        }
-        let first_addr = first as usize;
-
-        // Allocate remaining pages, checking contiguity.
-        for i in 1..count {
-            let p = self.alloc();
-            if p.is_null() || (p as usize) != first_addr + i * PMM_PAGE_SIZE {
-                // Non-contiguous or OOM — roll back.
-                if !p.is_null() {
-                    self.free(p);
+        let bm = unsafe { &mut *bitmap_mut() };
+        let mut run_start = 0;
+        let mut run_len = 0;
+        for page in 0..self.total_pages {
+            if bm[page / 8] & (1 << (page % 8)) != 0 {
+                run_len = 0;
+                continue;
+            }
+            if run_len == 0 {
+                run_start = page;
+            }
+            run_len += 1;
+            if run_len == count {
+                for used in run_start..run_start + count {
+                    bm[used / 8] |= 1 << (used % 8);
                 }
-                for j in 0..i {
-                    self.free((first_addr + j * PMM_PAGE_SIZE) as *mut u8);
-                }
-                return core::ptr::null_mut();
+                return (self.memory_start + run_start * PMM_PAGE_SIZE) as *mut u8;
             }
         }
-
-        first
+        core::ptr::null_mut()
     }
 
     /// Free a previously-allocated page.
@@ -166,8 +168,8 @@ impl PmmAllocator {
         bm[page / 8] &= !(1 << (page % 8));
     }
 
-    /// Count currently available physical pages for DEBUG ownership fixtures.
-    #[cfg(feature = "debug")]
+    /// Count currently available physical pages. Used by DEBUG ownership
+    /// fixtures and by the per-reap leak evidence line.
     pub fn available_pages(&self) -> usize {
         let bm = unsafe { &*bitmap_mut() };
         let mut available = 0;

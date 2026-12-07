@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.0  
+**Version:** 2.1  
 **Status:** Stable  
 **Last updated:** 2026-12-07
 
@@ -18,6 +18,7 @@ these conventions.
 - [Executable Format](#executable-format)
 - [Process Model](#process-model)
   - [Process startup and lifecycle contract](#process-startup-and-lifecycle-contract)
+  - [Blocking calls](#blocking-calls)
 - [Memory Layout](#memory-layout)
 - [Syscall Reference](#syscall-reference)
   - [0 — exit](#0--exit)
@@ -145,19 +146,23 @@ indicates an error, and `errno` contains the specific error code.
 
 | Code | Name            | Meaning                              |
 |------|-----------------|--------------------------------------|
+| 1    | `EPERM`         | Operation not permitted              |
 | 2    | `ENOENT`        | No such file or directory            |
 | 9    | `EBADF`         | Bad file descriptor                  |
+| 11   | `EAGAIN`        | The call blocked; retry it (see [Blocking calls](#blocking-calls)) |
 | 12   | `ENOMEM`        | Out of memory                        |
 | 13   | `EACCES`        | Permission denied                    |
 | 14   | `EFAULT`        | Bad address                          |
 | 19   | `ENODEV`        | No such device                      |
 | 20   | `ENOTDIR`       | Not a directory                      |
+| 21   | `EISDIR`        | Is a directory                       |
 | 22   | `EINVAL`        | Invalid argument                     |
 | 23   | `ENFILE`        | File table overflow                  |
 | 24   | `EMFILE`        | Too many open files                  |
 | 25   | `ENOTTY`        | Inappropriate ioctl for device       |
 | 29   | `ESPIPE`        | Illegal seek                         |
 | 30   | `EROFS`         | Read-only filesystem                 |
+| 32   | `EPIPE`         | Broken pipe (no reader left)         |
 | 36   | `ENAMETOOLONG`  | File name too long                   |
 | 38   | `ENOSYS`        | Function not implemented             |
 
@@ -209,10 +214,12 @@ VIBIX supports **multi-process preemptive multitasking** with:
 - **`fork()`** creates a child with a copy of the parent's kernel stack and
   shared file descriptors (OpenFileTable refcounted).
 - **`exec()`** replaces the current process image from a VFS path (ELF64 or
-  flat binary), resets brk, and closes fds >= 3.
-- **`waitpid()`** blocks the parent until a child exits, then reaps the zombie.
-- **`exit()`** marks the process as Zombie, wakes the parent if blocked, and
-  triggers a reschedule.
+  flat binary), frees the replaced address space, resets brk, and closes
+  fds >= 3.
+- **`waitpid()`** blocks the parent until a child exits, then reaps the zombie
+  (kernel stack and address space).
+- **`exit()`** (and death by signal) closes all of the process's descriptors,
+  marks it Zombie, wakes the parent if blocked, and triggers a reschedule.
 
 ### Process startup and lifecycle contract
 
@@ -245,7 +252,10 @@ untouched: `-2` (ENOENT, path not found), `-14` (EFAULT, bad pointer), `-7`
 status 127 (`name: command not found`) and any other exec failure to 126.
 
 **File descriptors:** `fork` shares the parent's open files (refcounted, shared
-offsets). `exec` closes fds ≥ 3; fds 0–2 (the tty) are inherited.
+offsets). `exec` closes fds ≥ 3; fds 0–2 are inherited, so a shell builds a
+pipeline by `dup2`-ing pipe ends onto 0/1 in the child before `exec`. A
+process's descriptors are closed when it exits or is killed, not when it is
+reaped, so a pipe reader sees end of file as soon as the last writer is gone.
 
 **Waiting:** `waitpid` stores the raw exit code in a u64 and returns 0 after a
 blocking wait, so callers loop (see [10 — waitpid](#10--waitpid)). A shell waits
@@ -254,12 +264,24 @@ for the exact PID it forked and reports that child's code as its `$?`.
 **Signals from the tty:** Ctrl-C while a process is blocked reading the tty
 sends SIGINT to that reader, discards pending terminal input, and wakes the
 reader without queuing data. With the default action the reader exits with
-status 130. With no blocked reader, Ctrl-C queues a newline instead.
+status 130. With no blocked reader, Ctrl-C queues a newline instead. Ctrl-D on
+an empty line makes the next `read` return 0 (end of file); on a partial line
+it delivers the typed bytes without a newline.
 
-**Lifecycle serial lines (kernel):** `VIBIX: PID <pid> exited with code
-<code>` on every `exit`, plus the `reboot` markers above. Test harnesses use
-these lines and VIBIT's own lines as evidence; they never print success markers
-from the host.
+**Signals from pipes:** writing to a pipe whose read end is closed raises
+SIGPIPE and returns `-EPIPE`. The default action terminates the writer with
+status 141 before it runs again (`yes | head -n 3` ends).
+
+**Lifecycle serial lines (kernel):**
+- `VIBIX: PID <pid> exited with code <code>` for every termination, by
+  `exit` or by signal (code 128 + signal number);
+- `VIBIX: reaped PID <pid>, <n> pages free` when a parent reaps a child (leak
+  evidence: identical fork/exec/exit cycles must return to the same count);
+- `VIBIX: fork by PID <pid> failed: <reason>` when `fork` returns an error;
+- `VIBIX: reboot refused for PID <pid> ...` and the `reboot` markers.
+
+Test harnesses use these lines and VIBIT's own lines as evidence; they never
+print success markers from the host.
 
 **Shell-requested shutdown (exit-status protocol):** processes do not share
 memory after `fork`, so the shell cannot set a flag that PID 1 reads. Instead
@@ -268,6 +290,30 @@ VIBIT reaps the shell, prints `VIBIT: reaped child <pid> status <code>`, and for
 250/251 calls `reboot(POWER_OFF)` / `reboot(RESTART)`. Any other status makes
 VIBIT respawn the shell (`VIBIT: respawning shell...`). If the reboot call
 returns, VIBIT prints `VIBIT: shutdown request failed` and respawns the shell.
+Only PID 1 may call `reboot`; anyone else gets `-EPERM`.
+
+### Blocking calls
+
+`read` and `write` on the tty and on pipes can make the caller wait. VIBIX does
+not restart the syscall in the kernel. The call **returns `-EAGAIN` (-11) after
+blocking the caller**, and the caller resumes with that value once something
+changed; it then simply issues the same call again:
+
+| Result  | `read` means | `write` means |
+|---------|--------------|---------------|
+| `> 0`   | bytes read | bytes written (may be short; write the rest) |
+| `0`     | end of file: pipe with no writer left, or Ctrl-D on the tty | — |
+| `-EAGAIN` | blocked until input arrived; retry | blocked until the pipe had space; retry |
+| `-EPIPE` | — | pipe has no reader left (SIGPIPE was raised) |
+
+A woken caller may find the condition unchanged (several sleepers on one pipe
+are woken together); retrying handles that. Before 2026-12-07 a blocked tty
+read returned 0, so 0 was "retry" and the tty never reported end of file.
+Readers that still treat 0 as "retry" spin on Ctrl-D but otherwise work;
+readers that treat every non-positive result as end of file now stop on
+`-EAGAIN` too (the legacy NASM test shells already did so for 0).
+
+`waitpid` keeps its own convention (returns 0 after blocking).
 
 ---
 
@@ -354,8 +400,10 @@ For `/dev/ttyS0` (fd 0/1/2 by default), writes go to the serial console
 - `rsi` = `buf`: Pointer to buffer in user address space.
 - `rdx` = `count`: Number of bytes to write.
 
-**Return:** Number of bytes written on success. For compatibility, invalid
-descriptors, invalid pointers, and zero-length writes return `0`.
+**Return:** Number of bytes written on success. Errors reported by the
+device or pipe pass through as negative errno: `-EAGAIN` (blocked on a full
+pipe, retry) and `-EPIPE` (no reader). For compatibility, invalid descriptors,
+invalid pointers, and zero-length writes return `0`.
 
 **Example:**
 ```asm
@@ -377,16 +425,19 @@ ssize_t read(int fd, void *buf, size_t count);
 **Description:** Reads up to `count` bytes from file descriptor `fd` into
 `buf`. Dispatches through VFS (same as write).
 
-For `/dev/ttyS0` (fd 0/1/2 by default), reads from the PS/2 keyboard circular
-buffer (non-blocking, may return 0). The keyboard driver decodes scan code set
-1 into ASCII, buffers keystrokes in a 256-byte ring buffer.
+For the tty (fd 0/1/2 by default), reads return completed lines from the
+canonical line discipline (keyboard and serial input, echoed by the kernel).
+With no completed line the caller blocks and the call returns `-EAGAIN`; 0
+means Ctrl-D (end of file). Pipes follow the same contract; see
+[Blocking calls](#blocking-calls).
 
 **Arguments:**
 - `rdi` = `fd`: File descriptor.
 - `rsi` = `buf`: Pointer to buffer in user address space.
 - `rdx` = `count`: Maximum number of bytes to read.
 
-**Return:** Number of bytes read. For compatibility, invalid descriptors,
+**Return:** Number of bytes read, 0 at end of file, or a negative errno from
+the device (`-EAGAIN` after blocking). For compatibility, invalid descriptors,
 invalid pointers, and zero-length reads return `u64::MAX`.
 
 ---
@@ -518,8 +569,9 @@ convention only VIBIT (PID 1) calls it, on behalf of the shell (see
 - `rsi` = `magic2`: Must be `0x28121969`.
 - `rdx` = `cmd`: Command constant.
 
-**Return:** Does not return when the request takes effect. `u64::MAX` on
-invalid magic/command or when the machine did not stop.
+**Return:** Does not return when the request takes effect. `-EPERM` when the
+caller is not PID 1 (other processes ask init, see the exit-status protocol).
+`u64::MAX` on invalid magic/command or when the machine did not stop.
 
 ---
 
@@ -548,8 +600,10 @@ communicate.
 
 **Arguments:** None.
 
-**Return:** Child PID (>= 3) to parent, 0 to child, or `u64::MAX` on error
-(table full / ENOMEM).
+**Return:** Child PID (>= 3) to parent, 0 to child, or a negative errno:
+`-ENOMEM` (no contiguous kernel stack or page-table memory) or `-EAGAIN`
+(process table full). The kernel prints `VIBIX: fork by PID <pid> failed:
+<reason>`. Callers test for a negative result.
 
 ---
 
@@ -659,11 +713,17 @@ descriptor.
 
 **Arguments:**
 - `rdi` = `path`: Path string (currently absolute paths only).
-- `rsi` = `flags`: Open flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x200, O_TRUNC=0x400).
+- `rsi` = `flags`: Open flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_APPEND=0x8,
+  O_CREAT=0x200, O_TRUNC=0x400). No mounted file system can create or
+  truncate files yet, and every writable vnode is a device, so O_APPEND and
+  O_TRUNC are accepted and have no effect.
 - `rdx` = `mode`: Permission bits (ignored for MVP).
 
 **Return:** File descriptor (>= 0) on success, or negative errno on error:
 - `-ENOENT`: Path not found.
+- `-EROFS`: O_CREAT for a path that does not exist, or write access to a
+  vnode without a write operation (initramfs files).
+- `-EISDIR`: Write access to a directory.
 - `-ENFILE`: Open file table full.
 - `-EMFILE`: Process fd table full.
 
@@ -807,9 +867,19 @@ int pipe(int pipefd[2]);
 end, `pipefd[1]` is the write end. Data written to the write end can be read
 from the read end.
 
-Uses a shared 4 KiB ring buffer (kmalloc'd). The two ends have separate vnodes
-with separate VnodeOps tables. The PipeBuf has a refcount of 2 — the buffer is
-freed when both ends are closed.
+Uses a shared 4 KiB ring buffer (kmalloc'd; 4095 bytes usable). The two ends
+have separate vnodes with separate VnodeOps tables. The PipeBuf has a refcount
+of 2 — the buffer is freed when both ends are closed. An end counts as closed
+when its last descriptor in any process is closed (descriptors are shared
+across `fork` and `dup`), including on exit.
+
+- `read` on an empty pipe blocks and returns `-EAGAIN` while a writer exists,
+  and returns 0 (end of file) once the write end is closed.
+- `write` to a full pipe blocks and returns `-EAGAIN`; otherwise it copies as
+  much as fits. With the read end closed it raises SIGPIPE and returns
+  `-EPIPE`.
+- Every data transfer and every close wakes all processes sleeping on the
+  pipe.
 
 **Arguments:**
 - `rdi` = `pipefd`: Pointer to a user-space array of two `i32`s.
@@ -855,6 +925,7 @@ Writes terminal attributes. Invalid, closed, or stale descriptors return
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-07 | 2.1     | Blocking calls return -EAGAIN; blocking pipes with EOF, EPIPE and SIGPIPE; tty Ctrl-D EOF; fds closed at exit; exec frees the old image; open reports EROFS/EISDIR; reboot is PID 1 only |
 | 2026-06-25 | 2.0     | Full rewrite: 19 syscalls, multi-process, VFS, pipes  |
 | 2026-06-22 | 1.1     | Added brk (#4), keyboard-backed read, errno, ELF loader |
 | 2026-06-20 | 1.0     | Initial release (exit, write, read, getpid)            |
