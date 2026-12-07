@@ -36,16 +36,29 @@ VIBIT_BIN     = $(VIBIT_DIR)/vibit.bin
 VISH_DIR      = $(abspath $(BUILD_DIR)/../../vish)
 VISH_BIN      = $(VISH_DIR)/vish.bin
 VISH_RUST_ELF = $(VISH_DIR)/target/x86_64-unknown-none/release/vibix
-GVIBU_DIR     = $(abspath $(BUILD_DIR)/../../gvibu-ai-lab/kernel)
-GVIBU_ELF_DIR = $(abspath $(BUILD_DIR)/../../gvibu-ai-lab/vibix-lib)
+GVIBU_DIR     = $(abspath $(BUILD_DIR)/../../gvibu)
+GVIBU_ELF_DIR = $(GVIBU_DIR)/vibix-lib
 
 .PHONY: all clean FORCE
 .ONESHELL:
 
 FORCE:
 
+# Both outputs are shared by every INIT flavour. Record the flavour that
+# produced them so switching INIT always rebuilds instead of reusing the other
+# flavour's /sbin/init. The stamp is rewritten only when INIT changes, so an
+# unchanged default build stays incremental.
+INIT_STAMP    = $(BUILD_DIR)/.init-stamp
+
+$(INIT_STAMP): FORCE
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(INIT)" ]; then printf '%s\n' "$(INIT)" > $@; fi
+
 ifeq ($(INIT),vibit)
+# VIBIT and VISH live in sibling repositories; always ask their Makefiles.
 $(OUTPUT) $(INITRAMFS): FORCE
+$(OUTPUT): $(INIT_STAMP)
+else
+$(OUTPUT): $(BLOB_ASM) $(wildcard $(BUILD_DIR)/*.inc) $(INIT_STAMP)
 endif
 
 all: $(OUTPUT) $(INITRAMFS)
@@ -78,4 +91,4 @@ else
 endif
 
 clean:
-	rm -f $(OUTPUT) $(INITRAMFS)
+	rm -f $(OUTPUT) $(INITRAMFS) $(INIT_STAMP)

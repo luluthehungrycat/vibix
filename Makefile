@@ -48,9 +48,15 @@ ifeq ($(VIBIX_STAGED_INITRAMFS),1)
 $(USR_BIN) $(USR_TAR):
 	@test -s "$(USR_TAR)" || { echo "ERROR: staged initramfs is missing or empty" >&2; exit 1; }
 else
-$(USR_BIN) $(USR_TAR):
+# Always delegate: userspace/Makefile knows the real prerequisites (NASM
+# sources, the INIT flavour stamp, sibling repos) and leaves its outputs
+# untouched when nothing changed, so the kernel relinks only on real changes.
+$(USR_BIN) $(USR_TAR): FORCE
 	$(MAKE) -C userspace all INIT=$(INIT)
 endif
+
+.PHONY: FORCE
+FORCE:
 
 # ── Stage 1: 64-bit flat binary ─────────────────────────────────────────────
 
@@ -70,7 +76,7 @@ context_switch.o: kernel/context_switch.asm
 # explicitly selected stable toolchain.  CI installs the same toolchain before
 # invoking this root Makefile.
 # Use `make DEBUG=1` to enable kernel debug output
-$(RUST_LIB): $(USR_BIN) $(USR_TAR) $(wildcard $(RUST_DIR)/src/*.rs) $(RUST_DIR)/Cargo.toml
+$(RUST_LIB): $(USR_BIN) $(USR_TAR) $(wildcard $(RUST_DIR)/src/*.rs $(RUST_DIR)/src/*/*.rs) $(RUST_DIR)/Cargo.toml
 	cd $(RUST_DIR) && \
 	RUSTFLAGS="-C code-model=kernel" \
 	$(CARGO) build --target $(RUST_TARGET) --release $(RUST_FEATURES)

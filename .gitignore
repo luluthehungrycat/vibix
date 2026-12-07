@@ -33,3 +33,4 @@ userspace/vibix_blob
 
 # Generated userspace test artifacts
 session-ses_*.md
+/userspace/.init-stamp
