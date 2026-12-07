@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-07
+
+### External-command workflow: VIBIX → VIBIT → VISH → GVIBU
+- **`integration/` (new)**: `manifest.json` declares the sibling repos, artifact builds,
+  formats and initramfs destinations (`sbin/init` = VIBIT, `bin/vish` = Rust VISH ELF,
+  `bin/{true,false,echo,printenv}` = GVIBU multicall ELF). `build.py` builds them, writes a
+  deterministic USTAR, builds the kernel in a synced copy (`integration/out/kernel-src`), and
+  records commits, dirty/untracked paths, tool versions and SHA-256 sums. `acceptance.py`
+  drives the real shell over serial: idle, exact output/status of external `true`, `false`,
+  `echo` (quoted args, absolute path), `printenv` + `export`, `command not found` (127),
+  pipe/redirect rejection with no process started, 100 launch/wait cycles, `exit` and Ctrl-C
+  respawn, and `poweroff` through VIBIT with QEMU exiting by itself. `README.md` documents it.
+- **`Makefile`**: `integration` and `integration_test ACCEL=kvm|tcg` targets.
+- **`kernel_rust/src/syscall.rs`**: `exit` prints `VIBIX: PID <pid> exited with code <code>`
+  (full decimal) as lifecycle evidence. `reboot` prints the requesting PID, uses the 8042 reset
+  line for restart and ACPI port 0x604 for power off, waits about 1 s, and then reports
+  `... did not take effect` and returns `u64::MAX` instead of running on silently.
+- **`kernel_rust/src/vfs/tty.rs`**: Ctrl-C delivered to a blocked reader now discards pending
+  input and wakes the reader without queuing a newline. The old newline outlived the reader
+  killed by SIGINT and reached the respawned shell (NASM VISH treated it as EOF and exited;
+  Rust VISH printed an extra prompt). Without a blocked reader the newline is still queued.
+- **`SYSCALL.md`**: new "Process startup and lifecycle contract" (entry registers/stack,
+  clobbers, exec errors and 127/126 mapping, fd inheritance, waitpid retry, tty SIGINT,
+  lifecycle lines, exit-status shutdown protocol 250/251). Corrected `fork` (eager per-page
+  copy, no shared user memory), `waitpid` (raw u64 status, 0 after a blocking wait, WNOHANG),
+  and `reboot`.
+- **`ROADMAP.md`**: recorded the demonstrated workflow, ordered userspace milestones, and
+  known gaps. **`test_kernel.py`**: expects the `VIBIT v0.3.0` banner. **`.gitignore`**:
+  ignores `integration/out/`.
+- **Cross-repo dependencies**: vibit `claude/exit-status-shutdown`, vish
+  `claude/external-commands`, gvibu `claude/rlib-panic-handler-feature`.
+- **Test results**: `integration/acceptance.py` PASS on the committed tree on KVM (3/3) and TCG (2/2), 113 external
+  processes each, highest PID > 99, QEMU exit status 0. With the tty change reverted, the
+  Ctrl-C step fails as expected (`respawned shell consumed input nobody typed`). `make test`,
+  `make test_vibit` and `make test_exec_argv_env` pass; anti-cheat passes. `make test_vibit`
+  had failed with "more than two shells were reaped" before the tty fix. `make test_tty_sigint`
+  was not run: its DEBUG fixture source is not in this tree.
+
 ## 2026-10-22
 
 ### Close argv/env runtime-evidence review findings

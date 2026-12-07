@@ -470,7 +470,7 @@ def test_kernel_alive():
 
 # ── VIBIT init system markers ─────────────────────────────────────────────────
 VIBIT_CHECKLIST = {
-    "VIBIT v0.2.0: PID 1 init":       "VIBIT banner",
+    "VIBIT v0.3.0: PID 1 init":       "VIBIT banner",
     "VIBIT: init task complete":       "Init task",
     "VIBIT: spawning shell":           "Shell spawn (fork)",
     "VIBIT: reaper loop":              "Reaper loop (waitpid)",
@@ -1162,7 +1162,7 @@ def _scheduler_probe_complete(serial_output):
 
 def _print_rust_elf_result(serial_output, require_shell_marker=False):
     required = {
-        "VIBIT v0.2.0: PID 1 init": "VIBIT banner",
+        "VIBIT v0.3.0: PID 1 init": "VIBIT banner",
         "VIBIT: init task complete": "Init task",
         "VIBIT: reaper loop": "Reaper loop (waitpid)",
     }

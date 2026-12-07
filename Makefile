@@ -35,7 +35,7 @@ INIT ?= default
 ASMFLAGS32  = -f elf32
 LDFLAGS32   = -m elf_i386 -T linker.ld -nostdlib
 
-.PHONY: all clean run debug test_tty_sigint test_elf_rollback test_exec_argv_env test_exec_argv_env_debug test_vibit test_vibit_rust test_vibit_rust_shell test_vibit_rust_large
+.PHONY: all clean run debug integration integration_test test_tty_sigint test_elf_rollback test_exec_argv_env test_exec_argv_env_debug test_vibit test_vibit_rust test_vibit_rust_shell test_vibit_rust_large
 
 all: vibix.elf
 
@@ -146,3 +146,13 @@ test_vibit_rust_shell:
 test_vibit_rust_large: clean
 	$(MAKE) INIT=vibit userspace/initramfs.tar
 	python3 anti_cheat.py && python3 -c "from test_kernel import test_vibit_rust_large; import sys; sys.exit(0 if test_vibit_rust_large() else 1)"
+
+# VIBIX -> VIBIT -> VISH -> GVIBU workflow. Builds from the sibling repos named
+# in integration/manifest.json into integration/out/ (never touches userspace/)
+# and runs the serial acceptance test. ACCEL=kvm|tcg.
+ACCEL ?= kvm
+integration:
+	python3 integration/build.py
+
+integration_test: integration
+	python3 anti_cheat.py && python3 integration/acceptance.py --accel $(ACCEL)

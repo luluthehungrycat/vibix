@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Finite QEMU acceptance test for the VIBIX -> VIBIT -> VISH -> GVIBU workflow.
+
+Every check reads the guest's own serial output: shell output, VIBIT's
+reaper log and the kernel's "VIBIX: PID <n> exited with code <c>" lifecycle
+line. The harness never prints a success marker into the guest stream.
+
+The run fails on any timeout, kernel panic or CPU exception, unexpected
+serial EOF, unexpected QEMU exit, or missing completion. QEMU is always
+terminated, and the full serial transcript is written to --log.
+
+Usage:
+  python3 integration/acceptance.py --accel kvm --kernel integration/out/vibix.elf \
+      --log integration/out/serial-kvm.log
+"""
+
+import argparse
+import os
+import re
+import selectors
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROMPT = "vish$ "
+EXIT_LINE = re.compile(r"VIBIX: PID (\d+) exited with code (\d+)")
+FATAL = (
+    "VIBIX: PANIC",
+    "VIBIX: EXCEPTION",
+    "VIBIT: respawn failed",
+    "VIBIT: shutdown request failed",
+    "did not take effect",
+    "vish: lost track of child process",
+    "vish: fork failed",
+)
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CYCLES = 100  # more launches than MAX_PROCS (64); also drives PIDs past 99
+
+
+class Failure(Exception):
+    pass
+
+
+class Guest:
+    def __init__(self, qemu: str, accel: str, kernel: Path, scale: float):
+        self.qemu, self.accel, self.kernel, self.scale = qemu, accel, kernel, scale
+        self.output = bytearray()
+        self.proc = None
+        self.conn = None
+        self.selector = selectors.DefaultSelector()
+        self.eof = False
+        self.expect_shutdown = False
+
+    # ── process management ────────────────────────────────────────────────
+    def start(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [
+            self.qemu, "-accel", self.accel, "-kernel", str(self.kernel),
+            "-serial", f"tcp:127.0.0.1:{port},server=on,wait=on",
+            "-display", "none", "-m", "512M", "-no-reboot",
+            # No -no-shutdown: an ACPI power-off must make QEMU exit by itself.
+        ]
+        self.command = command
+        self.proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10
+        while self.conn is None:
+            try:
+                self.conn = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+            except OSError:
+                if self.proc.poll() is not None:
+                    raise Failure(f"QEMU exited before serial connect: {self.stderr()}")
+                if time.monotonic() > deadline:
+                    raise Failure("serial TCP connection was not established")
+                time.sleep(0.05)
+        self.conn.setblocking(False)
+        self.selector.register(self.conn, selectors.EVENT_READ)
+
+    def stderr(self) -> str:
+        try:
+            return self.proc.stderr.read().decode(errors="replace").strip() if self.proc else ""
+        except Exception:
+            return ""
+
+    def stop(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    # ── serial I/O ────────────────────────────────────────────────────────
+    @property
+    def text(self) -> str:
+        return self.output.decode("utf-8", errors="replace")
+
+    def pump(self, timeout: float):
+        if not self.eof:
+            for key, _ in self.selector.select(timeout):
+                try:
+                    chunk = key.fileobj.recv(65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    self.eof = True
+                    self.selector.unregister(self.conn)
+                    break
+                self.output.extend(chunk)
+        else:
+            time.sleep(timeout)
+        text = self.text
+        for marker in FATAL:
+            if marker in text:
+                raise Failure(f"guest reported fatal condition: {marker!r}")
+        if not self.expect_shutdown:
+            if self.eof:
+                raise Failure("serial EOF before shutdown was requested")
+            if self.proc.poll() is not None:
+                raise Failure(f"QEMU exited unexpectedly with {self.proc.returncode}")
+
+    def wait_for(self, what: str, predicate, timeout: float):
+        deadline = time.monotonic() + timeout * self.scale
+        while True:
+            result = predicate(self.text)
+            if result:
+                return result
+            if time.monotonic() > deadline:
+                raise Failure(f"timeout waiting for {what}")
+            self.pump(0.05)
+
+    def send(self, line: str):
+        self.conn.sendall(line.encode() + b"\n")
+
+    def run(self, command: str, timeout: float = 10.0):
+        """Send one command line and return (output lines, exit records).
+
+        Output lines are the shell/program lines between the echoed command
+        and the next prompt, with kernel lifecycle lines removed and listed
+        separately as (pid, code) tuples.
+        """
+        start = len(self.text)
+        self.send(command)
+        segment = self.wait_for(
+            f"prompt after {command!r}",
+            lambda t: t[start:t.index(PROMPT, start)] if PROMPT in t[start:] else None,
+            timeout,
+        )
+        lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
+        exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
+        body = [l for l in lines if l and not EXIT_LINE.search(l)]
+        # The kernel tty echoes the line in canonical mode and vish's readline
+        # echoes it again (known double echo). Require one, allow two.
+        echoes = 0
+        while echoes < 2 and body and body[0] == command:
+            body.pop(0)
+            echoes += 1
+        if echoes == 0:
+            raise Failure(f"shell did not echo {command!r}; got {body[:1]!r}")
+        return body, exits
+
+
+def expect(condition: bool, message: str):
+    if not condition:
+        raise Failure(message)
+
+
+def check_external(guest: Guest, command: str, lines, code: int, seen_pids: set):
+    out, exits = guest.run(command)
+    expect(out == lines, f"{command!r}: expected output {lines!r}, got {out!r}")
+    expect(len(exits) == 1, f"{command!r}: expected one child exit record, got {exits!r}")
+    pid, status = exits[0]
+    expect(status == code, f"{command!r}: expected exit code {code}, kernel reported {status}")
+    expect(pid not in seen_pids, f"{command!r}: PID {pid} was reported twice")
+    seen_pids.add(pid)
+    return pid
+
+
+def scenario(guest: Guest, log):
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+
+    t0 = time.monotonic()
+    seen = set()
+    step("boot: waiting for VIBIT banner and first prompt")
+    guest.wait_for("VIBIT banner", lambda t: "VIBIT v0.3.0: PID 1 init" in t, 30)
+    guest.wait_for("first prompt", lambda t: PROMPT in t, 30)
+    # PID 1 and the shell run concurrently, so VIBIT's own boot line may land
+    # after the first prompt. Idle checking starts once both are visible.
+    guest.wait_for("VIBIT reaper loop", lambda t: "VIBIT: reaper loop\n" in t, 10)
+
+    step("idle: shell must stay quiet and alive for 3 s")
+    before = len(guest.output)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        guest.pump(0.1)
+    expect(len(guest.output) == before, f"unexpected output while idle: {guest.text[before:]!r}")
+
+    step("external true/false/echo with exact output and exit codes")
+    check_external(guest, "true", [], 0, seen)
+    check_external(guest, "false", [], 1, seen)
+    check_external(guest, "echo hello", ["hello"], 0, seen)
+    check_external(guest, "echo 'a  b' \"c d\"", ["a  b c d"], 0, seen)
+    check_external(guest, "/bin/echo absolute path", ["absolute path"], 0, seen)
+
+    step("environment via printenv and export")
+    check_external(guest, "printenv PATH", ["/bin"], 0, seen)
+    check_external(guest, "printenv HOME", ["/"], 0, seen)
+    out, exits = guest.run("export GREETING='hello  world'")
+    expect(out == [] and exits == [], f"export must be a builtin with no output: {out!r} {exits!r}")
+    check_external(guest, "printenv GREETING", ["hello  world"], 0, seen)
+
+    step("unknown command is rejected and the shell keeps working")
+    check_external(guest, "nosuchcmd --flag", ["nosuchcmd: command not found"], 127, seen)
+    check_external(guest, "echo still alive", ["still alive"], 0, seen)
+
+    step("unsupported syntax fails before anything runs")
+    out, exits = guest.run("echo left | echo right")
+    expect(out == ["vish: pipelines are not supported yet; nothing was run"],
+           f"pipeline rejection: {out!r}")
+    expect(exits == [], f"pipeline must not start a process: {exits!r}")
+    out, exits = guest.run("echo data > /tmp/x")
+    expect(len(out) == 1 and "redirections are not supported yet; nothing was run" in out[0],
+           f"redirect rejection: {out!r}")
+    expect(exits == [], f"redirect must not start a process: {exits!r}")
+
+    step(f"{CYCLES} launch/wait cycles")
+    for i in range(CYCLES):
+        kind = i % 3
+        if kind == 0:
+            check_external(guest, "true", [], 0, seen)
+        elif kind == 1:
+            check_external(guest, "false", [], 1, seen)
+        else:
+            check_external(guest, f"echo cycle {i}", [f"cycle {i}"], 0, seen)
+    expect(max(seen) > 99, f"expected PIDs above 99 after the cycles, max was {max(seen)}")
+    log(f"          external processes observed: {len(seen)}, highest PID {max(seen)}")
+
+    step("shell exit and VIBIT respawn")
+    start = len(guest.text)
+    guest.send("exit")
+    reaped = guest.wait_for(
+        "VIBIT reaping the shell",
+        lambda t: re.search(r"VIBIT: reaped child (\d+) status (\d+)", t[start:]), 10)
+    expect(reaped.group(2) == "0", f"shell exit status should be 0, got {reaped.group(2)}")
+    shell_pid = int(reaped.group(1))
+    expect(shell_pid not in seen, "VIBIT reaped a PID that belonged to an external command")
+    guest.wait_for("respawn message", lambda t: "VIBIT: respawning shell..." in t[start:], 10)
+    guest.wait_for("prompt from the new shell", lambda t: PROMPT in t[start:], 15)
+    check_external(guest, "printenv PATH", ["/bin"], 0, seen)
+    check_external(guest, "echo after respawn", ["after respawn"], 0, seen)
+
+    step("Ctrl-C at the prompt: SIGINT, VIBIT respawn, no stale input")
+    start = len(guest.text)
+    guest.conn.sendall(b"\x03")
+    reaped = guest.wait_for(
+        "VIBIT reaping the interrupted shell",
+        lambda t: re.search(r"VIBIT: reaped child (\d+) status (\d+)", t[start:]), 10)
+    expect(reaped.group(2) == "130", f"interrupted shell status should be 130, got {reaped.group(2)}")
+    expect(int(reaped.group(1)) != shell_pid, "Ctrl-C reaped the already-exited shell PID")
+    shell_pid = int(reaped.group(1))
+    after_reap = start + reaped.end()
+    guest.wait_for("prompt after Ctrl-C respawn", lambda t: PROMPT in t[after_reap:], 15)
+    # A newline left over from Ctrl-C would reach the new shell as an empty
+    # line (Rust vish re-prompts, NASM vish treats it as EOF and exits). Stay
+    # idle and require the new shell to print nothing after its first prompt.
+    end = time.monotonic() + 1.5
+    while time.monotonic() < end:
+        guest.pump(0.1)
+    first_prompt_end = guest.text.index(PROMPT, after_reap) + len(PROMPT)
+    stray = guest.text[first_prompt_end:]
+    expect(stray == "", f"respawned shell consumed input nobody typed: {stray!r}")
+    check_external(guest, "echo after interrupt", ["after interrupt"], 0, seen)
+
+    step("poweroff through VIBIT")
+    guest.expect_shutdown = True
+    start = len(guest.text)
+    guest.send("poweroff")
+    guest.wait_for("shell poweroff request",
+                   lambda t: "vish: asking init to poweroff" in t[start:], 10)
+    reaped = guest.wait_for(
+        "VIBIT reaping the shell with status 250",
+        lambda t: re.search(r"VIBIT: reaped child (\d+) status 250", t[start:]), 10)
+    guest.wait_for("VIBIT poweroff", lambda t: "VIBIT: shell requested poweroff" in t[start:], 10)
+    guest.wait_for("kernel poweroff", lambda t: "VIBIX: power off requested by PID 1" in t[start:], 10)
+    deadline = time.monotonic() + 15 * guest.scale
+    while guest.proc.poll() is None:
+        if time.monotonic() > deadline:
+            raise Failure("QEMU did not exit after the guest powered off")
+        guest.pump(0.05)
+    expect(guest.proc.returncode == 0, f"QEMU exit status {guest.proc.returncode}")
+    log(f"          QEMU exited by itself with status 0; total external processes {len(seen)}")
+    return len(seen)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="VIBIX shell workflow acceptance test")
+    parser.add_argument("--accel", choices=("kvm", "tcg"), required=True)
+    parser.add_argument("--kernel", type=Path, default=HERE / "out" / "vibix.elf")
+    parser.add_argument("--log", type=Path)
+    parser.add_argument("--qemu", default=os.environ.get("QEMU", "/usr/bin/qemu-system-x86_64"))
+    args = parser.parse_args()
+    log_path = args.log or HERE / "out" / f"serial-{args.accel}.log"
+    if not args.kernel.is_file():
+        print(f"FAIL: missing kernel {args.kernel}; run integration/build.py", file=sys.stderr)
+        return 2
+    if args.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        print("BLOCKED: /dev/kvm is not accessible", file=sys.stderr)
+        return 3
+
+    steps = []
+
+    def log(line):
+        steps.append(line)
+        print(line, flush=True)
+
+    guest = Guest(args.qemu, args.accel, args.kernel, scale=1.0 if args.accel == "kvm" else 3.0)
+    verdict, code = "FAIL", 1
+    try:
+        guest.start()
+        launched = scenario(guest, log)
+        verdict, code = "PASS", 0
+        log(f"PASS ({args.accel}): {launched} external commands")
+    except Failure as error:
+        log(f"FAIL ({args.accel}): {error}")
+    finally:
+        guest.stop()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_bytes(bytes(guest.output))
+        with open(log_path.with_suffix(".steps"), "w") as fh:
+            fh.write(f"command: {' '.join(getattr(guest, 'command', []))}\n")
+            fh.write(f"kernel: {args.kernel}\nverdict: {verdict}\n")
+            fh.write("\n".join(steps) + "\n")
+        print(f"serial log: {log_path}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
