@@ -157,15 +157,35 @@ impl Tty {
             } else {
                 false
             };
-            if !delivered {
-                // Do not let a stale or no-longer-blocked owner affect an
-                // unrelated process when push_byte() publishes the newline.
+            if delivered {
+                // SIGINT discards pending terminal input.  Wake the reader
+                // without queueing a byte: if SIGINT terminates it, a newline
+                // left in the ring would be consumed by the next reader (for
+                // example a respawned shell, which treats an empty line as
+                // EOF).  A reader that survives (SIG_IGN or a handler) sees a
+                // zero-byte read and blocks again.
+                self.tail = self.head;
                 self.waiting_pid = 0;
+                if let Some(proc) = crate::process::process_mut_if(reader_pid) {
+                    if proc.state == crate::process::ProcessState::Blocked {
+                        proc.state = crate::process::ProcessState::Ready;
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &raw mut crate::process::should_schedule,
+                                1,
+                            );
+                        }
+                    }
+                }
+                return;
             }
+            // Do not let a stale or no-longer-blocked owner affect an
+            // unrelated process when push_byte() publishes the newline.
+            self.waiting_pid = 0;
         }
 
-        // Push a newline through the normal completed-input path.  This
-        // preserves the existing wakeup and scheduling behavior.
+        // No blocked reader received SIGINT: publish a newline through the
+        // normal completed-input path so the next reader starts a fresh line.
         self.push_byte(b'\n');
     }
 
