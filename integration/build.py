@@ -169,6 +169,13 @@ def main() -> int:
             }
 
         entries = {item["path"]: artifact_bytes[item["artifact"]] for item in manifest["initramfs"]}
+        # Plain data files (for example /etc/motd for `<` redirections) come
+        # from this repository and are recorded with their own checksums.
+        data_files = []
+        for item in manifest.get("files", []):
+            data = (VIBIX / item["source"]).read_bytes()
+            entries[item["path"]] = data
+            data_files.append({"path": item["path"], "source": item["source"], "sha256": sha256(data)})
         archive = build_initramfs(entries)
         (out / "initramfs.tar").write_bytes(archive)
         record["initramfs"] = {
@@ -180,6 +187,7 @@ def main() -> int:
                  "sha256": record["artifacts"][item["artifact"]]["sha256"]}
                 for item in manifest["initramfs"]
             ],
+            "files": data_files,
         }
 
         tree = out / "kernel-src"

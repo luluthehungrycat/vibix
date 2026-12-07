@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "image": "vibix-shell-workflow",
-  "description": "VIBIX kernel booting VIBIT as PID 1, the Rust VISH shell, and external GVIBU commands.",
+  "description": "VIBIX kernel booting VIBIT as PID 1, the Rust VISH shell, and external GVIBU commands connected by pipes and redirections.",
   "repos": {
     "vibix": ".",
     "vibit": "../vibit",
@@ -34,7 +34,14 @@
     {"path": "bin/true", "artifact": "gvibu"},
     {"path": "bin/false", "artifact": "gvibu"},
     {"path": "bin/echo", "artifact": "gvibu"},
-    {"path": "bin/printenv", "artifact": "gvibu"}
+    {"path": "bin/printenv", "artifact": "gvibu"},
+    {"path": "bin/cat", "artifact": "gvibu"},
+    {"path": "bin/wc", "artifact": "gvibu"},
+    {"path": "bin/head", "artifact": "gvibu"},
+    {"path": "bin/yes", "artifact": "gvibu"}
+  ],
+  "files": [
+    {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}
   ],
   "kernel": {
     "build": ["make", "-B", "INIT=vibit", "VIBIX_STAGED_INITRAMFS=1", "vibix.elf"],

@@ -11,7 +11,10 @@ python3 integration/acceptance.py --accel kvm
 ```
 
 - `manifest.json` names the sibling repos (`../vibit`, `../vish`, `../gvibu`), the
-  build command and output of each artifact, and where it goes in the initramfs.
+  build command and output of each artifact, and where it goes in the initramfs
+  (the GVIBU multicall ELF is installed as `true`, `false`, `echo`, `printenv`,
+  `cat`, `wc`, `head` and `yes`). `files` adds plain data from
+  `integration/rootfs/` (today `/etc/motd`, the input for `<` tests).
 - `build.py` builds each artifact in its own repo, writes a deterministic USTAR
   initramfs, builds the kernel in a synced copy under `out/kernel-src` (the
   tracked `userspace/initramfs.tar` is never touched), and records commits,
@@ -20,9 +23,14 @@ python3 integration/acceptance.py --accel kvm
 - `acceptance.py` boots `out/vibix.elf` in QEMU (`/usr/bin/qemu-system-x86_64`
   by default; pass `--qemu` to override) and drives the shell over a serial
   socket. It passes only on guest serial evidence — kernel
-  `VIBIX: PID n exited with code c` lines and VIBIT reap/respawn/poweroff lines —
-  and fails on timeout, EOF, panic, exception, or an unexpected QEMU exit. The
-  run ends with `poweroff` through VIBIT and QEMU exiting by itself. The serial
-  log and step timings go to `out/serial-<accel>.log`.
+  `VIBIX: PID n exited with code c` and `VIBIX: reaped PID n, k pages free`
+  lines and VIBIT reap/respawn/poweroff lines — and fails on timeout, EOF,
+  panic, exception, or an unexpected QEMU exit. It covers external commands,
+  pipelines (one exit record per stage, SIGPIPE status 141 for `yes | head`),
+  redirections and their errors, a single terminal echo per line, Ctrl-D and
+  Ctrl-C respawn, and a leak check: free pages after each of the 100
+  fork/exec/exit cycles must not drift. The run ends with `poweroff` through
+  VIBIT and QEMU exiting by itself. The serial log and step timings go to
+  `out/serial-<accel>.log`.
 
 `out/` is ignored by git.

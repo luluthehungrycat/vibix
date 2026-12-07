@@ -1,5 +1,63 @@
 # Changelog
 
+## 2026-12-07 (later): pipelines, redirection and blocker fixes
+
+### Kernel
+- **Blocking contract** (`SYSCALL.md` "Blocking calls"): a read or write that has to wait blocks the
+  caller and returns `-EAGAIN`; the caller retries after the wakeup. `read` returns 0 only at end
+  of file. Syscalls 1/2 now pass negative errno from the vnode through (previously 0 / `u64::MAX`).
+- **`vfs/pipe.rs`**: blocking pipes. Empty + writer open → block; empty + writer closed → 0 (EOF);
+  full → block; reader closed → SIGPIPE + `-EPIPE`. Closing an end wakes every sleeper.
+  `process.rs` gains `wait_channel`, `block_current_on` and `wake_channel`.
+- **`signal.rs`**: SIGPIPE (13), default action terminate (status 141).
+- **`process.rs`**: descriptors are closed in `mark_zombie` (exit or signal), not at reap, so pipe
+  readers see EOF while the shell still waits. `mark_zombie` prints the `exited with code` line for
+  signal deaths too. **exec frees the replaced address space** (every user root owns its leaves;
+  fork copies eagerly). Reaping prints `VIBIX: reaped PID <n>, <k> pages free`. Fork failures print
+  a reason, return `-ENOMEM`/`-EAGAIN`, and free all three kernel-stack pages (only one was freed).
+- **`pmm.rs`**: `alloc_pages` searches for a contiguous run (first fit). It used to take the
+  lowest free page and fail if its neighbours were taken, so fork failed once exec started
+  returning single pages.
+- **`vfs/tty.rs`**: blocked reads return `-EAGAIN`; Ctrl-D on an empty line is end of file (0 once),
+  on a partial line it delivers the bytes. New DEBUG-only `self_test_ctrlc` fixture (no-reader,
+  missing-owner, non-blocked-owner, blocked-owner), run at boot by `lib.rs`, gives
+  `make test_tty_sigint` the markers it always expected.
+- **`vfs/mod.rs`**: `open` returns `-EROFS` for O_CREAT on a missing path or write access to a
+  vnode without a write op, `-EISDIR` for writing a directory; O_APPEND (0x8) is accepted.
+- **`syscall.rs`**: `reboot` is PID 1 only (`-EPERM` and a serial line otherwise).
+- **DEBUG tracing**: per-switch frame dumps (Rust and the asm IRQ/SYSCALL dumps, gated by
+  `debug_trace_enabled`) stop after 64 scheduler events. A dump per tick took longer than a tick at
+  115200 baud, livelocking DEBUG boots: this was the `test_vibit_rust_shell` timeout.
+
+### Build
+- **`userspace/Makefile`**: an `.init-stamp` records the INIT flavour, so switching `INIT` rebuilds
+  `vibix_blob.bin` and `initramfs.tar`; the default blob depends on its NASM sources. GVIBU paths
+  point at `../gvibu` instead of `../gvibu-ai-lab`.
+- **`Makefile`**: always delegates to `userspace/Makefile`; the Rust library also depends on
+  `src/*/*.rs` (VFS changes did not trigger a rebuild).
+
+### Integration
+- **`integration/manifest.json`**: GVIBU also installed as `cat`, `wc`, `head`, `yes`; new `files`
+  list (`/etc/motd` from `integration/rootfs/`), checksummed by `build.py`.
+- **`integration/acceptance.py`**: exactly one terminal echo per line; pipelines (two and three
+  stages, 10 000 bytes through 4 KiB pipes, `yes | head` ending with SIGPIPE 141), redirections
+  (`>`/`>>` to `/dev/null`, `<` from `/etc/motd`, `2>`, `2>&1 | wc`, builtin redirect), clear errors
+  (`> /tmp/x` read-only, missing input, `echo a |`, builtin in a pipeline), `printenv` of an unset
+  variable (status 1), Ctrl-D EOF and respawn, and a leak check: free pages after each of the 100
+  cycles must not drift. The idle check waits for the serial line to settle first.
+- **Docs**: `SYSCALL.md` 2.1, `ROADMAP.md` (milestone 1 done, gaps), `AGENTS.md`,
+  `integration/README.md`.
+
+### Cross-repo dependencies
+vish `claude/pipes-redirection`, gvibu `claude/pipe-commands`, vibit `claude/untrack-build-outputs`
+(also stops tracking the generated `vibit.bin`).
+
+### Test results
+See the commit message of this change for the final numbers; summary: acceptance PASS on KVM and
+TCG with free pages identical across all cycles; with exec reclamation disabled the leak check
+fails (63717 → 60252 pages). `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`,
+`test_elf_rollback`, `test_vibit_rust_shell` and `test_vibit_rust` pass.
+
 ## 2026-12-07
 
 ### External-command workflow: VIBIX → VIBIT → VISH → GVIBU
