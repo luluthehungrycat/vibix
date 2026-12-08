@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-08: writable /tmp (tmpfs), cd, rm; user-pointer validation
+
+### Kernel
+- **`vfs/tmpfs.rs`** (new): writable in-memory file system mounted at `/tmp`. Flat directory, static
+  table of 32 files, data in PMM pages below 32 MiB (identity-mapped), 256 KiB per file, 2 MiB in
+  total (`EFBIG`/`ENOSPC`). Pages are freed on truncation, or when a file is unlinked and closed.
+- **`vfs/mod.rs`**: `open` resolves relative paths against the cwd, creates files (`O_CREAT` via
+  `vfs_create`, `EROFS` outside tmpfs), truncates (`O_TRUNC`); `O_APPEND` in `write_description`,
+  shared by write syscalls 1 and 15; the close op balances the open op when the OFT is full; new
+  `unlink` (31); `chdir` stores a canonical path (`normalize_path`); errno EEXIST/EFBIG/ENOSPC.
+- **`vfs/rootfs.rs`**: `/tmp` mount point.
+- **Security** (found by automated review, both reproduced in the guest):
+  - exec of a non-initramfs file loaded the tmpfs node (kernel memory) as a program; observed page
+    fault at RIP 0x2000000. exec now accepts initramfs vnodes only (`-EACCES`).
+  - user buffers were unchecked: `process::user_range_ok` now guards read/write (1, 2, 14, 15),
+    getdents, stat, fstat, getcwd, uname, pipe, waitpid, sigaction and the tty ioctls (`-EFAULT`).
+- **`userspace/vibix_user_test.inc`** + `test_kernel.py`: Test 9 passes the kernel image
+  (0x200000) and an unmapped user address as buffers and requires `-EFAULT`.
+
+### Integration
+- `manifest.json`: `/bin/rm` (GVIBU). `acceptance.py`: create/append/truncate/read back in `/tmp`,
+  a three-page file, exact page accounting through the kernel's reap lines (two files hold 4
+  pages, `rm` returns all), `cd /tmp`, relative redirects and child paths, a file outliving the
+  shell, exec of `/tmp/prog` refused (126), and errors for `> /etc/x`, `> /tmp`, `rm /etc/motd`,
+  `rm /tmp`, `cd /etc/motd`.
+- Docs: `SYSCALL.md` 2.2 (file systems, open flags, chdir, getcwd, unlink, user pointers),
+  `ROADMAP.md` milestone 2, `AGENTS.md`, `integration/README.md`.
+
+### Cross-repo dependencies
+gvibu `claude/rm-command` (`rm`, unlink wrapper), vish `claude/cd-on-vibix` (`cd` through the
+launcher, errno texts). vibit unchanged (`claude/untrack-build-outputs`).
+
+### Test results
+From committed, clean trees (vibix `bc0aaf3`, vibit `fefff50`, vish `4dfb8ce`, gvibu `39a4fd3`;
+initramfs sha256 `50326bb493da…`, kernel `3dcc195e01ef…`):
+- Acceptance, KVM 3/3 PASS, TCG 2/2 PASS: 165 external commands each; free pages 64789 before the
+  files, 64785 while they exist, 64789 after `rm`; 64788 (one page for `/tmp/keep`) after every
+  one of the 100 cycles.
+- Negative controls: without tmpfs page release, "rm must return every file page" fails
+  (64790 → 64786); without the exec fs check, `/tmp/prog` page-faults the guest; with
+  `user_range_ok` forced true, `make test` loses the EFAULT check.
+- `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`, `test_elf_rollback`,
+  `test_vibit_rust_shell`, `test_vibit_rust`: PASS. vish: 74 unit tests; gvibu: 22 host tests.
+
 ## 2026-12-07 (later): pipelines, redirection and blocker fixes
 
 ### Kernel
