@@ -34,7 +34,9 @@
   `vibix_blob.bin` and `initramfs.tar`; the default blob depends on its NASM sources. GVIBU paths
   point at `../gvibu` instead of `../gvibu-ai-lab`.
 - **`Makefile`**: always delegates to `userspace/Makefile`; the Rust library also depends on
-  `src/*/*.rs` (VFS changes did not trigger a rebuild).
+  `src/*/*.rs` (VFS changes did not trigger a rebuild). A `.debug-stamp` records `DEBUG`, so
+  `make test` after a `DEBUG=1` build rebuilds the asm objects and the Rust library instead of
+  relinking debug objects (their IRQ frame dumps split serial lines and failed the dup2 check).
 
 ### Integration
 - **`integration/manifest.json`**: GVIBU also installed as `cat`, `wc`, `head`, `yes`; new `files`
@@ -53,10 +55,14 @@ vish `claude/pipes-redirection`, gvibu `claude/pipe-commands`, vibit `claude/unt
 (also stops tracking the generated `vibit.bin`).
 
 ### Test results
-See the commit message of this change for the final numbers; summary: acceptance PASS on KVM and
-TCG with free pages identical across all cycles; with exec reclamation disabled the leak check
-fails (63717 → 60252 pages). `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`,
-`test_elf_rollback`, `test_vibit_rust_shell` and `test_vibit_rust` pass.
+From the committed, clean trees (vibix `claude/pipes-redirection`, vibit `fefff50`, vish
+`0635c4c`, gvibu `7d8699e`; initramfs sha256 `172864804d75…`):
+- Acceptance, KVM: 3/3 PASS, TCG: 2/2 PASS. Each run: 137 external commands, 133 external
+  processes observed, free pages after every reap exactly 64810 (min = max).
+- Negative control: with exec reclamation disabled the leak check fails (63717 → 60252 pages).
+- `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint` (4 cases), `test_elf_rollback`,
+  `test_vibit_rust_shell`, `test_vibit_rust` and `make integration_test ACCEL=kvm`: PASS.
+- vish: 71 unit tests; gvibu: 21 host tests.
 
 ## 2026-12-07
 
