@@ -215,6 +215,37 @@ def check_pipeline(guest: Guest, command: str, lines, codes, seen_pids: set):
     return pids
 
 
+def run_keys(guest: Guest, keys: bytes, exits_expected: int, timeout: float = 10.0):
+    """Type raw key bytes at the prompt and return (output lines, exits).
+
+    The shell's line editor redraws the prompt itself (history recall), so
+    the end of the command is detected by the expected number of kernel exit
+    records followed by a fresh prompt that stays the last output.
+    """
+    start = len(guest.text)
+    guest.conn.sendall(keys)
+
+    def finished(text):
+        segment = text[start:]
+        if len(EXIT_LINE.findall(segment)) >= exits_expected and segment.endswith(PROMPT):
+            return segment
+        return None
+
+    guest.wait_for(f"prompt after keys {keys!r}", finished, timeout)
+    guest.settle(0.3)
+    segment = guest.text[start:]
+    expect(segment.endswith(PROMPT), f"output continued after keys {keys!r}: {segment[-80:]!r}")
+    exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
+    for m in REAP_LINE.finditer(segment):
+        guest.reaps.append((int(m.group(1)), int(m.group(2))))
+        guest.heap.append(int(m.group(3)))
+    lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
+    body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+    if body and body[-1] == PROMPT:
+        body.pop()  # the fresh prompt that ended the command
+    return body, exits
+
+
 def check_refused(guest: Guest, command: str, lines):
     """The shell reports an error and starts no process."""
     out, exits = guest.run(command)
@@ -330,6 +361,36 @@ def scenario(guest: Guest, log):
     check_external(guest, "rm tmp/rel", [], 0, seen)
     # Created now, read again after the shell has been replaced by a new one.
     check_external(guest, "echo kept across shells > /tmp/keep", [], 0, seen)
+
+    step("line editing at the prompt: raw tty, history, backspace, cooked programs")
+    # The shell edits the line in raw mode, so the kernel no longer echoes:
+    # every run() above already requires exactly one echo of each line.
+    check_external(guest, "echo history check", ["history check"], 0, seen)
+    # Up arrow (ESC [ A) recalls the previous line; a canonical tty would have
+    # turned the escape sequence into the literal text "[A".
+    out, exits = run_keys(guest, b"\x1b[A\n", 1)
+    expect(len(exits) == 1 and exits[0][1] == 0, f"recalled command must run once: {exits!r}")
+    expect(out[-2:] == ["vish$ echo history check", "history check"],
+           f"Up must redraw and run the previous line: {out!r}")
+    seen.update(pid for pid, _ in exits)
+    # Up then Down returns to an empty line: nothing runs.
+    out, exits = run_keys(guest, b"\x1b[A\x1b[B\n", 0)
+    expect(exits == [], f"an empty recalled line must not run anything: {exits!r}")
+    # Backspace (DEL) is handled by the shell's editor.
+    out, exits = run_keys(guest, b"echo abX\x7fc\n", 1)
+    expect(out[-1:] == ["abc"] and len(exits) == 1, f"backspace must edit the line: {out!r} {exits!r}")
+    seen.update(pid for pid, _ in exits)
+    # Programs get a cooked tty back: head reads a line typed after it
+    # started, which the kernel echoes once before head prints it.
+    start = len(guest.text)
+    guest.send("head -n 1")
+    guest.wait_for("head blocked on the tty",
+                   lambda t: re.search(r"head -n 1\r?\n", t[start:]), 10)
+    guest.settle(0.5)
+    out, exits = run_keys(guest, b"typed line\n", 1)
+    expect(out.count("typed line") == 2 and len(exits) == 1 and exits[0][1] == 0,
+           f"cooked tty must echo the line once and head must print it: {out!r} {exits!r}")
+    seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
     check_external(guest, "ls /bin", ["cat", "echo", "false", "head", "ls", "mkdir", "printenv",
