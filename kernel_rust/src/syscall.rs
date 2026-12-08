@@ -170,6 +170,10 @@ fn sys_uname(buf: u64, _: u64, _: u64, _: u64) -> u64 {
     let machine: [u8; 7] = *b"x86_64\0";
     let domainname: [u8; 6] = *b"VIBIX\0";
 
+    // struct utsname: six 65-byte fields.
+    if !crate::process::user_range_ok(buf, 6 * 65) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
+    }
     unsafe {
         core::ptr::copy_nonoverlapping(sysname.as_ptr(), buf as *mut u8, sysname.len());
         core::ptr::copy_nonoverlapping(nodename.as_ptr(), (buf + 65) as *mut u8, nodename.len());

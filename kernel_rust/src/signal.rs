@@ -369,6 +369,13 @@ pub fn sys_sigaction(signum: u64, act: u64, oldact: u64) -> i64 {
         return -22;  // EINVAL
     }
 
+    let size = core::mem::size_of::<SigAction>() as u64;
+    if (oldact != 0 && !crate::process::user_range_ok(oldact, size))
+        || (act != 0 && !crate::process::user_range_ok(act, size))
+    {
+        return -14; // EFAULT
+    }
+
     let proc = crate::process::process_mut(crate::process::current_pid());
 
     // Write old action to user space

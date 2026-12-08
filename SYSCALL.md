@@ -176,6 +176,15 @@ indicates an error, and `errno` contains the specific error code.
 Each syscall defines its own specific return convention (see
 [Syscall Reference](#syscall-reference)).
 
+### User pointers
+
+Every buffer the kernel copies into or out of (read/write 1, 2, 14, 15,
+getdents, stat, fstat, getcwd, uname, pipe, waitpid's status, sigaction,
+tcgetattr/TIOCGWINSZ, exec's vectors) must lie entirely in user space
+(`0x2000000` up to `0x0000_8000_0000_0000`) on present, user-accessible pages
+of the caller. Otherwise the call fails with `-EFAULT` before anything is
+copied or changed.
+
 ---
 
 ## Executable Format
@@ -650,7 +659,8 @@ with `EFAULT`. The initial PID 1 launch keeps its separate `rdi` command
 selector convention; this `argc/argv/envp` register contract applies to exec.
 
 **Return:** 0 on success, negative errno on error (process image is not replaced
-on error).
+on error). Programs are loaded from initramfs only: any other file (for
+example in `/tmp`) fails with `-EACCES`.
 
 ---
 
@@ -992,7 +1002,7 @@ closed, and its pages are freed then.
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
-| 2026-12-08 | 2.2     | Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |
+| 2026-12-08 | 2.2     | User pointers validated (EFAULT); exec only from initramfs (EACCES). Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |
 | 2026-12-07 | 2.1     | Blocking calls return -EAGAIN; blocking pipes with EOF, EPIPE and SIGPIPE; tty Ctrl-D EOF; fds closed at exit; exec frees the old image; open reports EROFS/EISDIR; reboot is PID 1 only |
 | 2026-06-25 | 2.0     | Full rewrite: 19 syscalls, multi-process, VFS, pipes  |
 | 2026-06-22 | 1.1     | Added brk (#4), keyboard-backed read, errno, ELF loader |

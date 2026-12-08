@@ -1848,6 +1848,10 @@ pub fn sys_exec(path: u64, argv: u64, envp: u64) -> i64 {
 /// Wait for a child process. Returns PID on success, 0 while blocked, or -1
 /// on error. A wakeup retries the syscall so a zombie is reaped exactly once.
 pub fn sys_waitpid(requested_pid: i64, wstatus: u64, flags: u64) -> i64 {
+    // Checked before a child is reaped, so a bad pointer loses no status.
+    if wstatus != 0 && !user_range_ok(wstatus, 8) {
+        return -14; // EFAULT
+    }
     let cur_pid = current_pid();
 
     // Find a matching child (scoped to release the immutable borrow)
