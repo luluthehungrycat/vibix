@@ -289,8 +289,54 @@ def scenario(guest: Guest, log):
     expect(out == [] and exits == [], f"builtin output must follow its redirect: {out!r} {exits!r}")
     check_external(guest, "echo builtin output restored", ["builtin output restored"], 0, seen)
 
+    step("writable /tmp: create, append, truncate, read back, remove")
+    # Free pages after a reap are exact (see the cycle check below), so the
+    # pages a file holds are visible in the kernel's own reap lines.
+    base = guest.reaps[-1][1]
+    check_external(guest, "echo first > /tmp/notes", [], 0, seen)
+    check_external(guest, "cat /tmp/notes", ["first"], 0, seen)
+    check_external(guest, "echo second >> /tmp/notes", [], 0, seen)
+    check_external(guest, "cat < /tmp/notes", ["first", "second"], 0, seen)
+    check_external(guest, "wc -l /tmp/notes", ["      2 /tmp/notes"], 0, seen)
+    check_external(guest, "echo replaced > /tmp/notes", [], 0, seen)
+    check_external(guest, "cat /tmp/notes", ["replaced"], 0, seen)
+    # 12000 bytes span three 4 KiB pages; head closes the pipe early, so yes
+    # dies from SIGPIPE as in the pipeline step.
+    check_pipeline(guest, "yes | head -n 6000 > /tmp/big", [], [0, 141], seen)
+    check_external(guest, "wc -c < /tmp/big", ["  12000"], 0, seen)
+    check_pipeline(guest, "cat /tmp/big | wc -l", ["   6000"], [0, 0], seen)
+    holding = guest.reaps[-1][1]
+    log(f"          free pages: {base} before, {holding} with /tmp/notes + /tmp/big")
+    expect(base - holding == 4,
+           f"two files of 1 and 3 pages should hold 4 pages, held {base - holding}")
+    check_external(guest, "rm /tmp/notes /tmp/big", [], 0, seen)
+    after_rm = guest.reaps[-1][1]
+    expect(after_rm == base, f"rm must return every file page: {base} before, {after_rm} after")
+    check_external(guest, "cat /tmp/notes",
+                   ["cat: /tmp/notes: No such file or directory"], 1, seen)
+
+    step("working directory: cd into /tmp, relative redirect, relative paths in children")
+    out, exits = guest.run("cd /tmp")
+    expect(out == [] and exits == [], f"cd must be a quiet builtin: {out!r} {exits!r}")
+    check_external(guest, "printenv PWD", ["/tmp"], 0, seen)
+    check_external(guest, "echo relative > rel", [], 0, seen)
+    check_external(guest, "cat /tmp/rel", ["relative"], 0, seen)
+    out, exits = guest.run("cd ..")
+    expect(out == [] and exits == [], f"cd .. must be quiet: {out!r} {exits!r}")
+    check_external(guest, "printenv PWD", ["/"], 0, seen)
+    check_external(guest, "cat tmp/rel", ["relative"], 0, seen)
+    check_external(guest, "rm tmp/rel", [], 0, seen)
+    # Created now, read again after the shell has been replaced by a new one.
+    check_external(guest, "echo kept across shells > /tmp/keep", [], 0, seen)
+
     step("redirection and syntax errors are reported before anything runs")
-    check_refused(guest, "echo data > /tmp/x", ["vish: /tmp/x: Read-only file system"])
+    check_refused(guest, "echo data > /etc/x", ["vish: /etc/x: Read-only file system"])
+    check_refused(guest, "echo data > /tmp", ["vish: /tmp: Is a directory"])
+    check_external(guest, "rm /etc/motd", ["rm: /etc/motd: Read-only file system"], 1, seen)
+    check_external(guest, "rm /tmp", ["rm: /tmp: Is a directory"], 1, seen)
+    out, exits = guest.run("cd /etc/motd")
+    expect(out == ["cd: /etc/motd: Not a directory"] and exits == [],
+           f"cd into a file must fail in the shell: {out!r} {exits!r}")
     check_refused(guest, "cat < /etc/nope", ["vish: /etc/nope: No such file or directory"])
     check_refused(guest, "echo data > /bin/echo", ["vish: /bin/echo: Read-only file system"])
     check_refused(guest, "echo a |", ["parse error: syntax error: missing command after `|`"])
@@ -331,6 +377,9 @@ def scenario(guest: Guest, log):
     guest.wait_for("prompt from the new shell", lambda t: PROMPT in t[start:], 15)
     check_external(guest, "printenv PATH", ["/bin"], 0, seen)
     check_external(guest, "echo after respawn", ["after respawn"], 0, seen)
+    # /tmp is kernel state: a file outlives the shell that wrote it.
+    check_external(guest, "cat /tmp/keep", ["kept across shells"], 0, seen)
+    check_external(guest, "rm /tmp/keep", [], 0, seen)
 
     step("Ctrl-D at the prompt: end of file, shell exits 0, VIBIT respawns")
     start = len(guest.text)

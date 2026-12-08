@@ -27,7 +27,9 @@ python3 integration/acceptance.py --accel kvm
   lines and VIBIT reap/respawn/poweroff lines — and fails on timeout, EOF,
   panic, exception, or an unexpected QEMU exit. It covers external commands,
   pipelines (one exit record per stage, SIGPIPE status 141 for `yes | head`),
-  redirections and their errors, a single terminal echo per line, Ctrl-D and
+  redirections and their errors, files in the writable `/tmp` (create,
+  append, truncate, read back, `rm`, exact page accounting, survival across a
+  shell respawn), `cd` with relative paths, a single terminal echo per line, Ctrl-D and
   Ctrl-C respawn, and a leak check: free pages after each of the 100
   fork/exec/exit cycles must not drift. The run ends with `poweroff` through
   VIBIT and QEMU exiting by itself. The serial log and step timings go to
