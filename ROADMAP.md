@@ -130,6 +130,20 @@ alarm, syslog, times, uname, uptime
   kernel raw mode every line is echoed twice; without the shell's cooked restore `head`'s input
   is not echoed.
 
+### Full-screen editor (2026-12-08)
+- GVIBU `edit FILE`: a modeless screen editor on the raw terminal — arrows, Home/End,
+  PgUp/PgDn, Backspace/Delete, Enter, tabs shown to 8 columns, horizontal scrolling, a status
+  line; Ctrl-S saves (adding a missing final newline), Ctrl-Q quits and asks twice when there
+  are unsaved changes. It uses the alternate screen and restores the terminal mode on exit.
+- `ioctl` (34) reaches the terminal's `TIOCGWINSZ` (fixed 80x25) and termios requests.
+- Found while building it: GVIBU flat binaries left `.bss` out of the file (so it shared the
+  stack page) and needed more than the kernel's single 4 KiB stack page. `vibix.ld` now links
+  `.bss` into the file and `_start` moves to a 64 KiB stack from `brk`.
+- Acceptance: new file, cursor edits on an existing file, unsaved-quit warning, read-only save
+  error, directory/usage/not-a-terminal errors, status line on row 25, and every page and heap
+  byte returned. Negative control: without syscall 34 the editor falls back to 24 rows and the
+  row-25 check fails.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
@@ -156,11 +170,11 @@ alarm, syslog, times, uname, uptime
 
 1. ~~**Pipelines and redirection**~~ — done 2026-12-07 (see "Milestone 1" above).
 2. ~~**Writable in-memory files**~~ — done 2026-12-08 (see "Milestone 2" above).
-3. **Minimal editor** — line or screen editor using raw tty mode (raw mode exists since
-   2026-12-08; `c_cc`/VMIN/VTIME and window size beyond the fixed 80x25 are still missing).
+3. ~~**Minimal editor**~~ — done 2026-12-08: GVIBU `edit` (see "Full-screen editor" above).
+   Still missing: `c_cc`/VMIN/VTIME, a real window size (fixed 80x25), search, undo.
 4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
-5. **Terminal MVP** — raw-mode line editing with history in VISH (TCSETS is a no-op today, so VISH
-   reads cooked lines), job control basics, `PATH` utilities.
+5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08); job
+   control basics and `PATH` utilities remain.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
 Known gaps after milestone 2: tmpfs has no `rename`/`O_EXCL`, and its pages must come from the low 32 MiB

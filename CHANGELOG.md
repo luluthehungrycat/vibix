@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-08 (evening): full-screen editor, ioctl
+
+### Kernel
+- **`ioctl` (34)** (`vfs/mod.rs`): passes a request to the descriptor's vnode ioctl operation
+  (`-ENOTTY` when there is none). Userspace can now read the terminal's `TIOCGWINSZ` (fixed
+  80x25), which existed in `tty_ioctl` but had no syscall.
+
+### Integration
+- `manifest.json`: `edit`. `acceptance.py`: editor step — a new file typed and saved, cursor-key
+  edits of an existing file (Down, End, Up, Home, Delete), the unsaved-quit warning, a save to
+  read-only `/etc/motd` failing with the kernel's error on the status line, errors for a
+  directory, no argument and a non-terminal stdin, the status line on row 25, and every page and
+  heap byte returned after the sessions (`SCREEN_CONTROL` strips private-mode sequences).
+- Docs: `SYSCALL.md` 2.5 (ioctl; the memory layout section described a two-page image and a brk
+  start of 0x2010000 — it now matches the loader: image pages, one stack page after them, brk
+  from 0x5000000, `.bss` not loaded, user page faults halt). `ROADMAP.md`, `AGENTS.md`,
+  `integration/README.md`.
+
+### Cross-repo dependencies
+gvibu `claude/edit` (`edit`, `.bss` linked into the flat file, 64 KiB `brk` stack in `_start`,
+termios/ioctl/`open_truncate` wrappers). vish and vibit unchanged.
+
 ## 2026-12-08 (later): heap leak, tmpfs directories, ls, raw tty and line editing
 
 ### Kernel
