@@ -1,5 +1,41 @@
 # Changelog
 
+## 2026-12-08 (later): heap leak, tmpfs directories, ls, raw tty and line editing
+
+### Kernel
+- **Heap leak fixed** (`vfs/initramfs.rs`): every initramfs lookup kmalloc'ed a vnode that was never
+  freed — 80 bytes per command, measured once the reap line reported the heap
+  (`VIBIX: reaped PID n, k pages free, h heap bytes free`; `kmm::free_bytes`). Vnodes are now
+  cached per archive entry.
+- **tmpfs directories** (`vfs/tmpfs.rs`): nodes record their parent slot; `mkdir` (32), `rmdir`
+  (33, `ENOTEMPTY`, `EBUSY` for `/` and mount points). `getdents` continues across calls (it
+  restarted at entry 0, so a reader looping to the end never finished); `d_type` carries real
+  values (`dtype`); `/bin`, `/sbin`, `/etc` list their initramfs files.
+- **Raw tty** (`vfs/tty.rs`): `tcsetattr` applies ICANON/ECHO/ISIG (TCSETS, TCSETSW, TCSETSF);
+  `tcgetattr` reports them; both returned errors as positive numbers and now return negative errno.
+
+### Integration
+- `manifest.json`: `ls`, `mkdir`, `rmdir`. `acceptance.py`: heap bytes must be identical after
+  each of the 100 cycles; `ls` of `/bin`, `/`, `/dev`, a file and nested `/tmp` directories,
+  `mkdir`/`rmdir` round trip with page accounting and errors; `run_keys` for raw key input —
+  Up recall, Up+Down, DEL editing, and a program reading a cooked, echoed line.
+- Docs: `SYSCALL.md` 2.3/2.4, `ROADMAP.md`, `AGENTS.md`, `integration/README.md`.
+
+### Cross-repo dependencies
+gvibu `claude/ls-mkdir` (`ls [-aF]`, `mkdir`, `rmdir`), vish `claude/raw-line-editing` (raw-mode
+line editor on VIBIX, history browsing fix). vibit unchanged.
+
+### Test results
+From committed, clean trees (vibix `9f63aac` on `claude/dirs-rawtty`, vibit `fefff50`, vish
+`65a7c8e`, gvibu `a2b605a`; initramfs sha256 `f142857c0a61…`, kernel `45186bf79a2a…`):
+- Acceptance, KVM 3/3 PASS, TCG 2/2 PASS: 192 external commands each; free pages 64740 and heap
+  1046752 bytes free after every one of the 100 cycles.
+- Negative controls: before the vnode cache the heap check fails (1035128..1042248); with
+  getdents restarting at 0, `ls /bin` never returns; with TCSETS ignored, every line is echoed
+  twice; without the shell's cooked restore, `head`'s input is not echoed.
+- `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`, `test_elf_rollback`,
+  `test_vibit_rust_shell`, `test_vibit_rust`: PASS. vish: 75 unit tests; gvibu: 25 host tests.
+
 ## 2026-12-08: writable /tmp (tmpfs), cd, rm; user-pointer validation
 
 ### Kernel
