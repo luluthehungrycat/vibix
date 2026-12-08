@@ -37,6 +37,8 @@ pub struct InitramfsEntry {
     pub data: *const u8,
     pub size: u64,
     pub entry_type: u8,
+    /// The entry's vnode, built on first lookup and shared afterwards.
+    pub vnode: *mut Vnode,
 }
 
 //==============================================================================
@@ -180,6 +182,7 @@ pub unsafe fn initramfs_init() {
             data: data_start,
             size: size_val as u64,
             entry_type: typ,
+            vnode: ptr::null_mut(),
         });
         idx += 1;
 
@@ -198,6 +201,12 @@ pub unsafe fn initramfs_init() {
 //==============================================================================
 
 pub unsafe fn initramfs_find(path: &[u8]) -> Option<(*const u8, u64, u8)> {
+    let entry = &*INITRAMFS_ENTRIES.add(find_index(path)?);
+    Some((entry.data, entry.size, entry.entry_type))
+}
+
+/// Index of the entry named exactly `path`.
+unsafe fn find_index(path: &[u8]) -> Option<usize> {
     let entries = INITRAMFS_ENTRIES;
     let count = INITRAMFS_COUNT;
     if entries.is_null() || count == 0 {
@@ -223,7 +232,7 @@ pub unsafe fn initramfs_find(path: &[u8]) -> Option<(*const u8, u64, u8)> {
             j += 1;
         }
         if matches && *entry.name.add(j) == 0 {
-            return Some((entry.data, entry.size, entry.entry_type));
+            return Some(i);
         }
     }
     None
@@ -257,7 +266,8 @@ pub unsafe fn initramfs_read(
 
 /// Allocate a new Vnode from the kernel heap for an initramfs-backed file.
 ///
-/// Allocated vnodes live forever (never freed in Phase 1 MVP).
+/// Called at most once per archive entry (see `initramfs_build_vnode`), so
+/// the heap cost is bounded by the archive, not by the number of lookups.
 fn alloc_vnode() -> Option<&'static mut Vnode> {
     unsafe {
         let ptr = kmm::kmalloc(mem::size_of::<Vnode>()) as *mut Vnode;
@@ -268,11 +278,18 @@ fn alloc_vnode() -> Option<&'static mut Vnode> {
     }
 }
 
-/// Build a vnode for an initramfs entry found by path.
+/// The vnode for an initramfs entry found by path, built on first use and
+/// cached in the entry. Every exec and open resolves a path, so allocating a
+/// fresh vnode per lookup leaked 80 heap bytes per command.
 ///
 /// Returns `None` if the entry is not found or allocation fails.
 pub unsafe fn initramfs_build_vnode(path: &[u8]) -> Option<&'static mut Vnode> {
-    let (data, size, entry_type) = initramfs_find(path)?;
+    let index = find_index(path)?;
+    let entry = &mut *INITRAMFS_ENTRIES.add(index);
+    if !entry.vnode.is_null() {
+        return Some(&mut *entry.vnode);
+    }
+    let (data, size, entry_type) = (entry.data, entry.size, entry.entry_type);
     let vn = alloc_vnode()?;
     let is_dir = entry_type == b'5';
     ptr::write(vn, Vnode {
@@ -284,6 +301,7 @@ pub unsafe fn initramfs_build_vnode(path: &[u8]) -> Option<&'static mut Vnode> {
         data: data as *mut (),
         mount: None,
     });
+    entry.vnode = vn as *mut Vnode;
     Some(vn)
 }
 

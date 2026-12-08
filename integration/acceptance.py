@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROMPT = "vish$ "
 EXIT_LINE = re.compile(r"VIBIX: PID (\d+) exited with code (\d+)")
-REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free")
+REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap bytes free")
 FATAL = (
     "VIBIX: PANIC",
     "VIBIX: EXCEPTION",
@@ -57,6 +57,7 @@ class Guest:
         self.eof = False
         self.expect_shutdown = False
         self.reaps = []  # (pid, free pages) from the kernel's reap lines
+        self.heap = []   # kernel heap bytes free, from the same lines
 
     # ── process management ────────────────────────────────────────────────
     def start(self):
@@ -174,6 +175,7 @@ class Guest:
         lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
         exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
         self.reaps.extend((int(m.group(1)), int(m.group(2))) for m in REAP_LINE.finditer(segment))
+        self.heap.extend(int(m.group(3)) for m in REAP_LINE.finditer(segment))
         body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
         # The canonical-mode TTY echoes the line exactly once; vish reads
         # cooked lines and must not echo it again.
@@ -368,6 +370,14 @@ def scenario(guest: Guest, log):
         f"max {max(warm)}, last {warm[-1]}")
     expect(max(warm) - min(warm) <= 2,
            f"free pages drift across identical cycles (leak?): {min(warm)}..{max(warm)}")
+    # The kernel heap holds vnodes, pipes and tables. Identical cycles must
+    # leave it exactly where it was, or long sessions exhaust its 1 MiB.
+    cycle_heap = guest.heap[-CYCLES:]
+    warm_heap = cycle_heap[10:]
+    log(f"          heap bytes free after reaps: first {cycle_heap[0]}, min {min(warm_heap)}, "
+        f"max {max(warm_heap)}, last {warm_heap[-1]}")
+    expect(max(warm_heap) == min(warm_heap),
+           f"kernel heap drifts across identical cycles (leak?): {min(warm_heap)}..{max(warm_heap)}")
 
     step("shell exit and VIBIT respawn")
     start = len(guest.text)
