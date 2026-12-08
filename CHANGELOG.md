@@ -34,6 +34,16 @@
 gvibu `claude/edit` (`edit`, `.bss` linked into the flat file, 64 KiB `brk` stack in `_start`,
 termios/ioctl/`open_truncate` wrappers). vish and vibit unchanged.
 
+### Test results
+From committed, clean trees (vibix `ec881b5` on `claude/editor`, vibit `fefff50`, vish `65a7c8e`,
+gvibu `e4f8a41`; initramfs sha256 `ed5fd2c33eb7…`, kernel `70a41590b661…`):
+- Acceptance, KVM 3/3 PASS and TCG 8/8 PASS: 203 external commands each; free pages 64636 and
+  heap 1046632 bytes free after every one of the 100 cycles; 0 serial bytes dropped.
+- Negative control: with syscall 34 unregistered the editor falls back to 24 rows and the
+  row-25 status check fails.
+- `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`, `test_elf_rollback`,
+  `test_vibit_rust_shell`, `test_vibit_rust`: PASS. gvibu: 35 host tests (10 for `edit`).
+
 ## 2026-12-08 (later): heap leak, tmpfs directories, ls, raw tty and line editing
 
 ### Kernel
