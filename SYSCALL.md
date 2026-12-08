@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.2  
+**Version:** 2.3  
 **Status:** Stable  
 **Last updated:** 2026-12-07
 
@@ -130,9 +130,11 @@ syscall             ; ⟶ rax = bytes written
 | 26 | `tcsetattr`| `int tcsetattr(int fd, const void *termios)`                 | ✅     |
 | 27 | `getcwd`   | `char *getcwd(char *buf, size_t size)`                        | ✅     |
 | 31 | `unlink`   | `int unlink(const char *path)`                                | ✅     |
+| 32 | `mkdir`    | `int mkdir(const char *path, int mode)`                       | ✅     |
+| 33 | `rmdir`    | `int rmdir(const char *path)`                                 | ✅     |
 
 Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
-documented here; 32–63 are reserved for future expansion.
+documented here; 34–63 are reserved for future expansion.
 
 ---
 
@@ -157,6 +159,7 @@ indicates an error, and `errno` contains the specific error code.
 | 12   | `ENOMEM`        | Out of memory                        |
 | 13   | `EACCES`        | Permission denied                    |
 | 14   | `EFAULT`        | Bad address                          |
+| 16   | `EBUSY`         | Busy (mount point, root)             |
 | 17   | `EEXIST`        | File exists                          |
 | 19   | `ENODEV`        | No such device                      |
 | 20   | `ENOTDIR`       | Not a directory                      |
@@ -172,6 +175,7 @@ indicates an error, and `errno` contains the specific error code.
 | 32   | `EPIPE`         | Broken pipe (no reader left)         |
 | 36   | `ENAMETOOLONG`  | File name too long                   |
 | 38   | `ENOSYS`        | Function not implemented             |
+| 39   | `ENOTEMPTY`     | Directory not empty                  |
 
 Each syscall defines its own specific return convention (see
 [Syscall Reference](#syscall-reference)).
@@ -729,9 +733,9 @@ allocates an OpenFileTable entry, and returns the lowest available file
 descriptor.
 
 **File systems:** `/` (rootfs + initramfs) is read-only; `/dev` holds the
-devices; `/tmp` is a writable in-memory tmpfs: one flat directory of regular
-files whose data lives in physical pages (at most 32 files, 256 KiB per file,
-2 MiB in total). A tmpfs file's pages are freed when the file is truncated,
+devices; `/tmp` is a writable in-memory tmpfs: directories (`mkdir`/`rmdir`)
+and regular files whose data lives in physical pages (at most 32 files and
+directories together, 256 KiB per file, 2 MiB in total). A tmpfs file's pages are freed when the file is truncated,
 or when it has been unlinked and its last open description is closed.
 
 **Arguments:**
@@ -841,7 +845,13 @@ int getdents(int fd, struct dirent *dirp, int count);
 ```
 
 **Description:** Reads directory entries from a directory file descriptor.
-Each call returns up to `count` entries.
+Each call returns up to `count` entries and continues after the last entry
+the previous call on the same open description returned; 0 means the listing
+is complete (`lseek(fd, 0, SEEK_SET)` starts over). Records are fixed-size
+`struct Dirent` (280 bytes: `d_ino` u64, `d_off` i64, `d_reclen` u16, `d_type`
+u8 at offset 18, NUL-terminated `d_name` at 19). `d_type` is DT_CHR 2,
+DT_DIR 4 or DT_REG 8. `/bin`, `/sbin` and `/etc` list their initramfs files;
+`count * 280` bytes must be a valid user buffer.
 
 **Arguments:**
 - `rdi` = `fd`: Directory file descriptor.
@@ -998,10 +1008,40 @@ closed, and its pages are freed then.
 
 ---
 
+### 32 — mkdir
+
+```c
+int mkdir(const char *path, int mode);
+```
+
+**Description:** Creates an empty directory. Only tmpfs directories accept new
+entries; `mode` is ignored (directories are 0755).
+
+**Return:** 0, or `-EEXIST` (the path exists), `-ENOENT` (parent missing),
+`-ENOTDIR`, `-EROFS` (outside tmpfs), `-ENOSPC` (no free tmpfs slot),
+`-ENAMETOOLONG`.
+
+---
+
+### 33 — rmdir
+
+```c
+int rmdir(const char *path);
+```
+
+**Description:** Removes an empty tmpfs directory. A directory that is still
+open stays usable through its descriptors until closed.
+
+**Return:** 0, or `-ENOENT`, `-ENOTDIR` (not a directory), `-ENOTEMPTY`,
+`-EBUSY` (`/` or a mount point such as `/tmp`), `-EROFS` (outside tmpfs).
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-08 | 2.3     | tmpfs directories: mkdir (32), rmdir (33), EBUSY, ENOTEMPTY; getdents continues across calls and reports real d_type; /bin, /sbin, /etc list their files |
 | 2026-12-08 | 2.2     | User pointers validated (EFAULT); exec only from initramfs (EACCES). Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |
 | 2026-12-07 | 2.1     | Blocking calls return -EAGAIN; blocking pipes with EOF, EPIPE and SIGPIPE; tty Ctrl-D EOF; fds closed at exit; exec frees the old image; open reports EROFS/EISDIR; reboot is PID 1 only |
 | 2026-06-25 | 2.0     | Full rewrite: 19 syscalls, multi-process, VFS, pipes  |

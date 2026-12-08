@@ -121,7 +121,7 @@ unsafe fn devfs_readdir(_vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
     de.d_ino = (index + 1) as u64;
     de.d_off = 0;
     de.d_reclen = core::mem::size_of::<Dirent>() as u16;
-    de.d_type = dtype as u8;
+    de.d_type = crate::vfs::dtype(dtype);
     let mut i = 0usize;
     while i < name_bytes.len() && i < 256 {
         de.d_name[i] = name_bytes[i];

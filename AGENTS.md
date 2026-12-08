@@ -136,7 +136,11 @@ node table; file data lives in PMM pages that must lie below 32 MiB (the kernel
 only identity-maps that range). Creation goes through `vfs_create` (O_CREAT in
 `sys_open`), O_APPEND through `vfs::write_description` (used by both write
 syscalls — keep it that way). The open/close vnode ops count open descriptions;
-a file is freed when unlinked and closed. See SYSCALL.md 2.2.
+a node is freed when unlinked and closed. Nodes record their parent slot;
+directory inodes encode the slot (`TMPFS_INO_BASE + 1 + slot`), so
+`dir_id(vnode)` finds the children. Initramfs vnodes are cached per archive
+entry — never allocate per lookup (the reap line reports heap bytes; the
+acceptance test requires them constant). See SYSCALL.md 2.3.
 
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:
@@ -144,7 +148,7 @@ When building with `INIT=vibit`:
 - `bin/vish` = NASM flat binary shell (from `../vish/vish.bin`)
 - `bin/vish_rust` = Rust ELF shell (from `../vish/target/.../vibix`, experimental)
 - The end-to-end image with the Rust shell and GVIBU commands
-  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm` from
+  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm`, `ls`, `mkdir`, `rmdir` from
   `../gvibu/vibix-lib/`) is built by `integration/build.py` from
   `integration/manifest.json`, not by `INIT=vibit`.
 

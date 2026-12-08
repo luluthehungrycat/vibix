@@ -205,6 +205,35 @@ pub unsafe fn initramfs_find(path: &[u8]) -> Option<(*const u8, u64, u8)> {
     Some((entry.data, entry.size, entry.entry_type))
 }
 
+/// The `n`-th direct child of directory `prefix` (for example `b"bin"`):
+/// its name and whether it is a directory. Nested entries are skipped.
+pub unsafe fn initramfs_child(prefix: &[u8], n: usize) -> Option<(&'static [u8], bool)> {
+    let mut seen = 0usize;
+    for i in 0..INITRAMFS_COUNT {
+        let entry = &*INITRAMFS_ENTRIES.add(i);
+        if entry.name.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        while len < 100 && *entry.name.add(len) != 0 {
+            len += 1;
+        }
+        let full: &'static [u8] = core::slice::from_raw_parts(entry.name, len);
+        let Some(rest) = full.strip_prefix(prefix).and_then(|r| r.strip_prefix(b"/")) else {
+            continue;
+        };
+        let rest = rest.strip_suffix(b"/").unwrap_or(rest);
+        if rest.is_empty() || rest.contains(&b'/') {
+            continue;
+        }
+        if seen == n {
+            return Some((rest, entry.entry_type == b'5'));
+        }
+        seen += 1;
+    }
+    None
+}
+
 /// Index of the entry named exactly `path`.
 unsafe fn find_index(path: &[u8]) -> Option<usize> {
     let entries = INITRAMFS_ENTRIES;
