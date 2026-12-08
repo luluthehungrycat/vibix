@@ -130,13 +130,21 @@ only at end of file (Ctrl-D on the tty, pipe without writers). See SYSCALL.md
 - Descriptors are closed in `mark_zombie` (exit or signal death), not at reap,
   so pipe readers see end of file while the parent still waits.
 
+### Writable files: tmpfs at /tmp
+`vfs/tmpfs.rs` is the only writable file system: a flat directory with a static
+node table; file data lives in PMM pages that must lie below 32 MiB (the kernel
+only identity-maps that range). Creation goes through `vfs_create` (O_CREAT in
+`sys_open`), O_APPEND through `vfs::write_description` (used by both write
+syscalls — keep it that way). The open/close vnode ops count open descriptions;
+a file is freed when unlinked and closed. See SYSCALL.md 2.2.
+
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:
 - `sbin/init` = VIBIT init system (from `../vibit/vibit.bin`)
 - `bin/vish` = NASM flat binary shell (from `../vish/vish.bin`)
 - `bin/vish_rust` = Rust ELF shell (from `../vish/target/.../vibix`, experimental)
 - The end-to-end image with the Rust shell and GVIBU commands
-  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes` from
+  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm` from
   `../gvibu/vibix-lib/`) is built by `integration/build.py` from
   `integration/manifest.json`, not by `INIT=vibit`.
 

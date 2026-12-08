@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.1  
+**Version:** 2.2  
 **Status:** Stable  
 **Last updated:** 2026-12-07
 
@@ -124,11 +124,15 @@ syscall             ; ⟶ rax = bytes written
 | 18 | `dup`      | `int dup(int oldfd)`                                          | ✅     |
 | 19 | `dup2`     | `int dup2(int oldfd, int newfd)`                              | ✅     |
 | 20 | `pipe`     | `int pipe(int pipefd[2])`                                     | ✅     |
+| 23 | `chdir`    | `int chdir(const char *path)`                                 | ✅     |
 | 24 | `isatty`   | `int isatty(int fd)`                                         | ✅     |
 | 25 | `tcgetattr`| `int tcgetattr(int fd, void *termios)`                       | ✅     |
 | 26 | `tcsetattr`| `int tcsetattr(int fd, const void *termios)`                 | ✅     |
+| 27 | `getcwd`   | `char *getcwd(char *buf, size_t size)`                        | ✅     |
+| 31 | `unlink`   | `int unlink(const char *path)`                                | ✅     |
 
-Slots 21–23 and 27–63 are reserved for future expansion.
+Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
+documented here; 32–63 are reserved for future expansion.
 
 ---
 
@@ -153,6 +157,7 @@ indicates an error, and `errno` contains the specific error code.
 | 12   | `ENOMEM`        | Out of memory                        |
 | 13   | `EACCES`        | Permission denied                    |
 | 14   | `EFAULT`        | Bad address                          |
+| 17   | `EEXIST`        | File exists                          |
 | 19   | `ENODEV`        | No such device                      |
 | 20   | `ENOTDIR`       | Not a directory                      |
 | 21   | `EISDIR`        | Is a directory                       |
@@ -160,6 +165,8 @@ indicates an error, and `errno` contains the specific error code.
 | 23   | `ENFILE`        | File table overflow                  |
 | 24   | `EMFILE`        | Too many open files                  |
 | 25   | `ENOTTY`        | Inappropriate ioctl for device       |
+| 27   | `EFBIG`         | File too large (tmpfs: 256 KiB)      |
+| 28   | `ENOSPC`        | No space left (tmpfs: 32 files, 2 MiB) |
 | 29   | `ESPIPE`        | Illegal seek                         |
 | 30   | `EROFS`         | Read-only filesystem                 |
 | 32   | `EPIPE`         | Broken pipe (no reader left)         |
@@ -711,19 +718,31 @@ int open(const char *path, int flags, ...);
 allocates an OpenFileTable entry, and returns the lowest available file
 descriptor.
 
+**File systems:** `/` (rootfs + initramfs) is read-only; `/dev` holds the
+devices; `/tmp` is a writable in-memory tmpfs: one flat directory of regular
+files whose data lives in physical pages (at most 32 files, 256 KiB per file,
+2 MiB in total). A tmpfs file's pages are freed when the file is truncated,
+or when it has been unlinked and its last open description is closed.
+
 **Arguments:**
-- `rdi` = `path`: Path string (currently absolute paths only).
+- `rdi` = `path`: Path string; a relative path is resolved against the
+  caller's working directory (see `chdir`).
 - `rsi` = `flags`: Open flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_APPEND=0x8,
-  O_CREAT=0x200, O_TRUNC=0x400). No mounted file system can create or
-  truncate files yet, and every writable vnode is a device, so O_APPEND and
-  O_TRUNC are accepted and have no effect.
+  O_CREAT=0x200, O_TRUNC=0x400). O_CREAT creates a missing file in a tmpfs
+  directory. O_TRUNC empties a tmpfs file opened for writing. O_APPEND makes
+  every write on this description (syscalls 1 and 15) start at the current end
+  of file. O_EXCL is not supported.
 - `rdx` = `mode`: Permission bits (ignored for MVP).
 
 **Return:** File descriptor (>= 0) on success, or negative errno on error:
-- `-ENOENT`: Path not found.
-- `-EROFS`: O_CREAT for a path that does not exist, or write access to a
+- `-ENOENT`: Path not found (or, with O_CREAT, its directory not found).
+- `-EROFS`: O_CREAT for a missing path outside tmpfs, or write access to a
   vnode without a write operation (initramfs files).
 - `-EISDIR`: Write access to a directory.
+- `-ENOTDIR`: A path component that must be a directory is not one.
+- `-ENOSPC`: O_CREAT with all 32 tmpfs file slots in use.
+- `-ENAMETOOLONG`: Path longer than 255 bytes, or a tmpfs name longer
+  than 63 bytes.
 - `-ENFILE`: Open file table full.
 - `-EMFILE`: Process fd table full.
 
@@ -771,7 +790,10 @@ ssize_t write(int fd, const void *buf, size_t count);
 ```
 
 **Description:** VFS-dispatched write (same as syscall 1 but through VFS).
-Writes up to `count` bytes through the vnode write op.
+Writes up to `count` bytes through the vnode write op. Both write syscalls
+honour O_APPEND. A tmpfs write may be short when a limit is reached; the next
+write then fails with `-EFBIG` (256 KiB per file) or `-ENOSPC` (2 MiB for all
+files, or no free low memory).
 
 **Arguments:**
 - `rdi` = `fd`: File descriptor.
@@ -921,10 +943,56 @@ Writes terminal attributes. Invalid, closed, or stale descriptors return
 
 ---
 
+### 23 — chdir
+
+```c
+int chdir(const char *path);
+```
+
+**Description:** Sets the caller's working directory. Relative paths given to
+`open`, `stat`, `chdir` and `unlink` are resolved against it, and `fork`
+copies it to the child. The stored directory is canonical: `.`, `..`, repeated
+and trailing slashes are removed, so `getcwd` reports the directory itself.
+
+**Return:** 0, `-ENOENT`, `-ENOTDIR` (not a directory) or `-ENAMETOOLONG`.
+
+---
+
+### 27 — getcwd
+
+```c
+char *getcwd(char *buf, size_t size);
+```
+
+**Description:** Copies the working directory (NUL-terminated, truncated to
+`size - 1` bytes) into `buf`.
+
+**Return:** `buf` on success, `-EFAULT` for a null buffer.
+
+---
+
+### 31 — unlink
+
+```c
+int unlink(const char *path);
+```
+
+**Description:** Removes a file name. Only tmpfs files can be removed; an open
+file stays readable and writable through its descriptors until the last one is
+closed, and its pages are freed then.
+
+**Return:** 0 on success, or negative errno:
+- `-ENOENT`: No such file.
+- `-EISDIR`: The path is a directory.
+- `-EROFS`: The file is on a read-only file system (rootfs, initramfs, devfs).
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-08 | 2.2     | Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |
 | 2026-12-07 | 2.1     | Blocking calls return -EAGAIN; blocking pipes with EOF, EPIPE and SIGPIPE; tty Ctrl-D EOF; fds closed at exit; exec frees the old image; open reports EROFS/EISDIR; reboot is PID 1 only |
 | 2026-06-25 | 2.0     | Full rewrite: 19 syscalls, multi-process, VFS, pipes  |
 | 2026-06-22 | 1.1     | Added brk (#4), keyboard-backed read, errno, ELF loader |

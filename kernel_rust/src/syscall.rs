@@ -91,13 +91,11 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
             Some(ref mut vn) => *vn as *mut crate::vfs::Vnode,
             None => return 0,
         };
-        match (*(*vnode).ops).write {
-            Some(write_fn) => {
-                // Negative results are errno values (-EAGAIN after blocking,
-                // -EPIPE for a pipe without readers) and pass through.
-                let nwritten = write_fn(vnode, buf as *const u8, len as usize, &mut (*of).offset);
-                nwritten as i64 as u64
-            }
+        // Negative results are errno values (-EAGAIN after blocking, -EPIPE
+        // for a pipe without readers, -ENOSPC/-EFBIG from tmpfs) and pass
+        // through.
+        match crate::vfs::write_description(of, vnode, buf as *const u8, len as usize) {
+            Some(nwritten) => nwritten as i64 as u64,
             None => 0,
         }
     }
