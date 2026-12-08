@@ -77,6 +77,9 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
     if fd as usize >= MAX_FDS || buf == 0 || len == 0 {
         return 0;
     }
+    if !crate::process::user_range_ok(buf, len) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
+    }
     let pid = current_pid();
     let proc = process_mut(pid);
     let oft_idx = proc.fd_table.fds[fd as usize];
@@ -107,6 +110,9 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
 fn sys_read(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
     if fd as usize >= MAX_FDS || buf == 0 || len == 0 {
         return u64::MAX;
+    }
+    if !crate::process::user_range_ok(buf, len) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
     }
     let pid = current_pid();
     let proc = process_mut(pid);

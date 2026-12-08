@@ -118,6 +118,30 @@ impl ExecVectors {
     }
 }
 
+/// True if every byte of `[addr, addr + len)` is a user-space address whose
+/// page is present and user-accessible in the current address space. Syscalls
+/// check user buffers with this before any vnode op copies through them, so a
+/// kernel address cannot be passed off as a buffer (pipes, tty and tmpfs
+/// would otherwise copy kernel memory in or out). User pages are mapped
+/// writable today, so presence + user access also covers copies into them.
+pub fn user_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr < USER_CODE_ADDR || end > crate::elf::USER_ADDR_LIMIT {
+        return false;
+    }
+    let mut page = addr & !0xFFF;
+    while page < end {
+        if !crate::paging::is_user_accessible(page) {
+            return false;
+        }
+        page += 0x1000;
+    }
+    true
+}
+
 fn user_byte(addr: u64) -> Result<u8, i64> {
     if addr < USER_CODE_ADDR
         || addr >= crate::elf::USER_ADDR_LIMIT
@@ -1592,7 +1616,13 @@ pub fn sys_exec(path: u64, argv: u64, envp: u64) -> i64 {
         Err(e) => return -e as i64,
     };
 
-    // 3. Extract data pointer and size from vnode
+    // 3. Extract data pointer and size from vnode. Only initramfs vnodes
+    //    describe their file as contiguous bytes at `data`; a tmpfs vnode's
+    //    `data` is its node, so reading `size` bytes there would copy kernel
+    //    memory into the new image. Executables must come from initramfs.
+    if vn.fs_type != crate::vfs::FsType::InitramFS {
+        return -(crate::vfs::EACCES as i64);
+    }
     let data = vn.data as *const u8;
     let size = vn.size as usize;
     if data.is_null() || size == 0 {

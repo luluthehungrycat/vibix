@@ -676,6 +676,9 @@ fn sys_read_vfs(fd: u64, buf: u64, count: u64, _arg4: u64) -> u64 {
         if buf == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
         }
+        if !crate::process::user_range_ok(buf, count) {
+            return (-EFAULT as i64) as u64;
+        }
 
         let of = match open_file::oft_get(fd_entry as usize) {
             Some(of) => of,
@@ -709,6 +712,9 @@ fn sys_write_vfs(fd: u64, buf: u64, count: u64, _arg4: u64) -> u64 {
         }
         if buf == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
+        }
+        if !crate::process::user_range_ok(buf, count) {
+            return (-EFAULT as i64) as u64;
         }
 
         let of = match open_file::oft_get(fd_entry as usize) {
@@ -786,6 +792,10 @@ fn sys_getdents(fd: u64, dirent: u64, count: u64, _arg4: u64) -> u64 {
         if dirent == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
         }
+        let dirent_bytes = count.saturating_mul(core::mem::size_of::<open_file::Dirent>() as u64);
+        if !crate::process::user_range_ok(dirent, dirent_bytes) {
+            return (-EFAULT as i64) as u64;
+        }
 
         let of = match open_file::oft_get(fd_entry as usize) {
             Some(of) => of,
@@ -857,6 +867,9 @@ fn sys_stat(path: u64, statbuf: u64, _arg3: u64, _arg4: u64) -> u64 {
         };
 
         // 4. Fill stat struct
+        if !crate::process::user_range_ok(statbuf, core::mem::size_of::<Stat>() as u64) {
+            return (-EFAULT as i64) as u64;
+        }
         let mut st: Stat = core::mem::zeroed();
         stat_from_vnode(&*vn, &mut st);
 
@@ -884,7 +897,7 @@ fn sys_fstat(fd: u64, statbuf: u64, _arg3: u64, _arg4: u64) -> u64 {
         if fd_entry < 0 {
             return (-EBADF as i64) as u64;
         }
-        if statbuf == 0 {
+        if statbuf == 0 || !crate::process::user_range_ok(statbuf, core::mem::size_of::<Stat>() as u64) {
             return (-EFAULT as i64) as u64;
         }
 
@@ -1034,8 +1047,8 @@ fn sys_getcwd(buf: u64, size: u64, _arg3: u64, _arg4: u64) -> u64 {
         // 2. Find the NUL terminator to determine the actual cwd length
         let cwd_len = proc.cwd.iter().position(|&b| b == 0).unwrap_or(255);
 
-        // 3. If buf is NULL, return -EFAULT
-        if buf == 0 {
+        // 3. If buf is NULL or not a user buffer of `size` bytes, return -EFAULT
+        if buf == 0 || !crate::process::user_range_ok(buf, size) {
             return (-EFAULT as i64) as u64;
         }
 

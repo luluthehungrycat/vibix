@@ -334,6 +334,11 @@ def scenario(guest: Guest, log):
     check_refused(guest, "echo data > /tmp", ["vish: /tmp: Is a directory"])
     check_external(guest, "rm /etc/motd", ["rm: /etc/motd: Read-only file system"], 1, seen)
     check_external(guest, "rm /tmp", ["rm: /tmp: Is a directory"], 1, seen)
+    # Programs run only from initramfs: exec of a tmpfs file is refused
+    # (EACCES) instead of loading the kernel's tmpfs node as an image.
+    check_external(guest, "echo not a program > /tmp/prog", [], 0, seen)
+    check_external(guest, "/tmp/prog", ["/tmp/prog: cannot execute"], 126, seen)
+    check_external(guest, "rm /tmp/prog", [], 0, seen)
     out, exits = guest.run("cd /etc/motd")
     expect(out == ["cd: /etc/motd: Not a directory"] and exits == [],
            f"cd into a file must fail in the shell: {out!r} {exits!r}")
