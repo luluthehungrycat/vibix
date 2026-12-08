@@ -1212,7 +1212,8 @@ fn sys_tcgetattr(fd: u64, arg: u64, _arg3: u64, _arg4: u64) -> u64 {
         }
         // Delegate to the TTY ioctl handler (TCGETS = 0x5401)
         let rc = crate::vfs::tty::tty_ioctl(vn, 0x5401, arg);
-        if rc < 0 { (-rc as i64) as u64 } else { 0 }
+        // rc is already a negative errno.
+        if rc < 0 { (rc as i64) as u64 } else { 0 }
     }
 }
 
@@ -1244,6 +1245,7 @@ fn sys_tcsetattr(fd: u64, arg: u64, _arg3: u64, _arg4: u64) -> u64 {
         }
         // Delegate to TTY ioctl (TCSETS = 0x5402)
         let rc = crate::vfs::tty::tty_ioctl(vn, 0x5402, arg);
-        if rc < 0 { (-rc as i64) as u64 } else { 0 }
+        // rc is already a negative errno.
+        if rc < 0 { (rc as i64) as u64 } else { 0 }
     }
 }

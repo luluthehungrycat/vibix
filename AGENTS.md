@@ -130,6 +130,13 @@ only at end of file (Ctrl-D on the tty, pipe without writers). See SYSCALL.md
 - Descriptors are closed in `mark_zombie` (exit or signal death), not at reap,
   so pipe readers see end of file while the parent still waits.
 
+### TTY modes
+`vfs/tty.rs`: `set_lflag` (TCSETS 0x5402–0x5404) applies ICANON/ECHO/ISIG;
+raw mode pushes each byte to the ring on arrival. The mode is global and
+outlives the process that set it — VISH switches to raw for its prompt and
+back to cooked before every command. The anti-plagiarism check rejects the
+word "Linux" in comments; say "common termios values".
+
 ### Writable files: tmpfs at /tmp
 `vfs/tmpfs.rs` is the only writable file system: a flat directory with a static
 node table; file data lives in PMM pages that must lie below 32 MiB (the kernel

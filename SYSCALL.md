@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.3  
+**Version:** 2.4  
 **Status:** Stable  
 **Last updated:** 2026-12-07
 
@@ -947,8 +947,11 @@ closed, or stale descriptors return `-EBADF`.
 int tcgetattr(int fd, void *termios);
 ```
 
-Reads terminal attributes. Invalid, closed, or stale descriptors return
-`-EBADF`; non-TTY descriptors return `-ENOTTY`.
+Reads terminal attributes into a 60-byte termios (`c_iflag`, `c_oflag`,
+`c_cflag`, `c_lflag` as u32 at offsets 0, 4, 8, 12). `c_lflag` reports the
+current ISIG (0x1), ICANON (0x2) and ECHO (0x8) bits. Invalid, closed, or stale
+descriptors return `-EBADF`; non-TTY descriptors return `-ENOTTY`; a bad buffer
+returns `-EFAULT` (errors are negative, like every other call).
 
 ---
 
@@ -958,8 +961,20 @@ Reads terminal attributes. Invalid, closed, or stale descriptors return
 int tcsetattr(int fd, const void *termios);
 ```
 
-Writes terminal attributes. Invalid, closed, or stale descriptors return
-`-EBADF`; non-TTY descriptors return `-ENOTTY`.
+Writes terminal attributes. Only `c_lflag` (offset 12) is applied:
+- ICANON set: canonical mode — the kernel buffers and edits lines (backspace,
+  Ctrl-D end of file) and `read` returns whole lines.
+- ICANON clear: raw mode — every byte reaches `read` as it arrives (`read`
+  returns as soon as one byte is available; `c_cc` VMIN/VTIME are not
+  interpreted). Switching to raw mode hands a partly typed line to the reader.
+- ECHO: the kernel echoes input (in both modes).
+- ISIG: Ctrl-C raises SIGINT for the blocked reader; without it Ctrl-C is the
+  byte 0x03.
+
+The mode is a property of the one system terminal and survives the process
+that set it; a shell is expected to restore cooked mode for the programs it
+starts (VISH does). Invalid, closed, or stale descriptors return `-EBADF`;
+non-TTY descriptors return `-ENOTTY`; a bad buffer returns `-EFAULT`.
 
 ---
 
@@ -1041,6 +1056,7 @@ open stays usable through its descriptors until closed.
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-08 | 2.4     | tcsetattr applies ICANON/ECHO/ISIG (raw mode); tcgetattr reports them; tcgetattr/tcsetattr errors are negative |
 | 2026-12-08 | 2.3     | tmpfs directories: mkdir (32), rmdir (33), EBUSY, ENOTEMPTY; getdents continues across calls and reports real d_type; /bin, /sbin, /etc list their files |
 | 2026-12-08 | 2.2     | User pointers validated (EFAULT); exec only from initramfs (EACCES). Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |
 | 2026-12-07 | 2.1     | Blocking calls return -EAGAIN; blocking pipes with EOF, EPIPE and SIGPIPE; tty Ctrl-D EOF; fds closed at exit; exec frees the old image; open reports EROFS/EISDIR; reboot is PID 1 only |
