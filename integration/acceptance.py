@@ -29,7 +29,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROMPT = "vish$ "
 EXIT_LINE = re.compile(r"VIBIX: PID (\d+) exited with code (\d+)")
-REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap bytes free")
+REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap bytes free, (\d+) serial bytes dropped")
+# The kernel prints its lifecycle lines whenever a process exits or is reaped,
+# which can fall between two writes of a still-running pipeline stage (wc
+# writes each padding space separately). Cut them out of the byte stream
+# before splitting lines, so program output stays intact around them.
+KERNEL_LINE = re.compile(r"VIBIX: (?:PID \d+ exited with code \d+|reaped PID \d+, \d+ pages free, "
+                         r"\d+ heap bytes free, \d+ serial bytes dropped)\n\r?")
+
+
+def output_lines(segment: str):
+    """Program and shell output lines of `segment`, kernel lines removed."""
+    text = KERNEL_LINE.sub("", segment)
+    lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", text)]
+    return [l for l in lines if l]
 FATAL = (
     "VIBIX: PANIC",
     "VIBIX: EXCEPTION",
@@ -112,6 +125,12 @@ class Guest:
     def text(self) -> str:
         return self.output.decode("utf-8", errors="replace")
 
+    @property
+    def dropped(self) -> int:
+        """Serial bytes the kernel gave up on, from the latest reap line."""
+        counts = [int(m.group(4)) for m in REAP_LINE.finditer(self.text)]
+        return counts[-1] if counts else 0
+
     def pump(self, timeout: float):
         if not self.eof:
             for key, _ in self.selector.select(timeout):
@@ -174,11 +193,10 @@ class Guest:
             lambda t: t[start:t.index(PROMPT, start)] if PROMPT in t[start:] else None,
             timeout,
         )
-        lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
         exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
         self.reaps.extend((int(m.group(1)), int(m.group(2))) for m in REAP_LINE.finditer(segment))
         self.heap.extend(int(m.group(3)) for m in REAP_LINE.finditer(segment))
-        body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+        body = output_lines(segment)
         # The canonical-mode TTY echoes the line exactly once; vish reads
         # cooked lines and must not echo it again.
         if not body or body[0] != command:
@@ -241,8 +259,7 @@ def run_keys(guest: Guest, keys: bytes, exits_expected: int, timeout: float = 10
     for m in REAP_LINE.finditer(segment):
         guest.reaps.append((int(m.group(1)), int(m.group(2))))
         guest.heap.append(int(m.group(3)))
-    lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
-    body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+    body = output_lines(segment)
     if body and body[-1] == PROMPT:
         body.pop()  # the fresh prompt that ended the command
     return body, exits
@@ -539,6 +556,9 @@ def scenario(guest: Guest, log):
     expect(max(warm_heap) == min(warm_heap),
            f"kernel heap drifts across identical cycles (leak?): {min(warm_heap)}..{max(warm_heap)}")
 
+    # Output checks are only meaningful if the kernel sent every byte.
+    expect(guest.dropped == 0, f"kernel serial output dropped {guest.dropped} bytes")
+
     step("shell exit and VIBIT respawn")
     start = len(guest.text)
     guest.send("exit")
@@ -642,6 +662,7 @@ def main() -> int:
         log(f"PASS ({args.accel}): {launched} external commands")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
+        log(f"          serial bytes dropped by the kernel so far: {guest.dropped}")
     finally:
         guest.stop()
         log_path.parent.mkdir(parents=True, exist_ok=True)

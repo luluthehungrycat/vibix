@@ -296,8 +296,12 @@ status 141 before it runs again (`yes | head -n 3` ends).
 **Lifecycle serial lines (kernel):**
 - `VIBIX: PID <pid> exited with code <code>` for every termination, by
   `exit` or by signal (code 128 + signal number);
-- `VIBIX: reaped PID <pid>, <n> pages free` when a parent reaps a child (leak
-  evidence: identical fork/exec/exit cycles must return to the same count);
+- `VIBIX: reaped PID <pid>, <n> pages free, <h> heap bytes free, <d> serial
+  bytes dropped` when a parent reaps a child (leak evidence: identical
+  fork/exec/exit cycles must return to the same counts; `d` counts bytes the
+  serial driver gave up on after its busy-wait timeout, so lost output can be
+  told from wrong output). These lines can fall between two writes of another
+  running process, inside its output line.
 - `VIBIX: fork by PID <pid> failed: <reason>` when `fork` returns an error;
 - `VIBIX: reboot refused for PID <pid> ...` and the `reboot` markers.
 

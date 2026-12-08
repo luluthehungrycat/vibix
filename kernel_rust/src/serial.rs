@@ -6,9 +6,17 @@
 //==============================================================================
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SERIAL_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Bytes `putchar` gave up on because the transmitter stayed busy. Reported
+/// in the reap line so a harness can tell lost output from wrong output.
+static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn dropped_bytes() -> u64 {
+    DROPPED_BYTES.load(Ordering::Relaxed)
+}
 
 //--- Register offsets from COM1 base (0x3F8) --------------------------------
 const SERIAL_COM1_BASE: u16 = 0x3F8;
@@ -78,7 +86,9 @@ impl SerialPort {
         while (inb(self.base + SERIAL_LSR) & SERIAL_LSR_THR_EMPTY) == 0 {
             timeout -= 1;
             if timeout == 0 {
-                return;  // give up — don't hang
+                // Give up rather than hang; count what is lost.
+                DROPPED_BYTES.fetch_add(if c == '\n' { 2 } else { 1 }, Ordering::Relaxed);
+                return;
             }
         }
         outb(self.base + SERIAL_DATA, byte);
@@ -89,6 +99,7 @@ impl SerialPort {
             while (inb(self.base + SERIAL_LSR) & SERIAL_LSR_THR_EMPTY) == 0 {
                 timeout -= 1;
                 if timeout == 0 {
+                    DROPPED_BYTES.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }

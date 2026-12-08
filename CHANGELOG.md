@@ -7,7 +7,19 @@
   (`-ENOTTY` when there is none). Userspace can now read the terminal's `TIOCGWINSZ` (fixed
   80x25), which existed in `tty_ioctl` but had no syscall.
 
+- **Serial drop counter** (`serial.rs`): `putchar` gives up after a busy-wait timeout; the bytes
+  it drops are now counted and printed in the reap line
+  (`..., h heap bytes free, d serial bytes dropped`).
+
 ### Integration
+- **Harness fix — intermittent TCG failure** of `echo one two three | cat | wc -w` (2 of 16 TCG
+  runs: output `    3`, then no output). Not a guest bug: the serial log shows `wc` printed
+  `      3`, but the shell reaped the finished stages while `wc` was still writing, and the
+  kernel's reap line landed inside `wc`'s line — between two of its one-byte padding writes the
+  first time, before its newline the second. The harness dropped whole lines containing kernel
+  lines. `output_lines` now cuts kernel lines out of the byte stream before splitting. The
+  first suspicion, bytes lost to `putchar`'s timeout, was ruled out with the new counter (0 in
+  the failing run); the acceptance run now requires it to stay 0.
 - `manifest.json`: `edit`. `acceptance.py`: editor step — a new file typed and saved, cursor-key
   edits of an existing file (Down, End, Up, Home, Delete), the unsaved-quit warning, a save to
   read-only `/etc/motd` failing with the kernel's error on the status line, errors for a

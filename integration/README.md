@@ -23,14 +23,16 @@ python3 integration/acceptance.py --accel kvm
 - `acceptance.py` boots `out/vibix.elf` in QEMU (`/usr/bin/qemu-system-x86_64`
   by default; pass `--qemu` to override) and drives the shell over a serial
   socket. It passes only on guest serial evidence — kernel
-  `VIBIX: PID n exited with code c` and `VIBIX: reaped PID n, k pages free`
+  `VIBIX: PID n exited with code c` and `VIBIX: reaped PID n, k pages free, h heap bytes free, d serial bytes dropped`
   lines and VIBIT reap/respawn/poweroff lines — and fails on timeout, EOF,
   panic, exception, or an unexpected QEMU exit. It covers external commands,
   pipelines (one exit record per stage, SIGPIPE status 141 for `yes | head`),
   redirections and their errors, files in the writable `/tmp` (create,
   append, truncate, read back, `rm`, exact page accounting, survival across a
   shell respawn), `cd` with relative paths, `ls`/`mkdir`/`rmdir` in nested
-  tmpfs directories, the full-screen `edit` driven by raw keys (save,
+  tmpfs directories (kernel lines are cut out of the byte stream, since one
+  can land inside a pipeline stage's output line; no serial byte may be
+  dropped), the full-screen `edit` driven by raw keys (save,
   cursor edits, unsaved-quit warning, read-only save error, status line on
   the 25th row reported by `ioctl`), a kernel heap that must not drift across cycles, a single terminal echo per line, Ctrl-D and
   Ctrl-C respawn, and a leak check: free pages after each of the 100
