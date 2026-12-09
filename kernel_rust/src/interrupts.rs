@@ -438,10 +438,31 @@ fn hex_str(val: u64) -> [u8; 18] {
 // The handler called from interrupts.asm isr_common
 //------------------------------------------------------------------------------
 
+/// Signal that terminates a user process for CPU exception `int_no`, or
+/// `None` for exceptions that say nothing about the running program (NMI,
+/// double fault, machine check, reserved vectors): those still halt.
+fn user_fault_signal(int_no: u64) -> Option<u64> {
+    match int_no {
+        0 | 16 | 19 => Some(8),                     // SIGFPE
+        6 => Some(4),                               // SIGILL
+        1 | 3 => Some(5),                           // SIGTRAP
+        4 | 5 | 10 | 11 | 12 | 13 | 14 | 17 | 21 => Some(11), // SIGSEGV
+        _ => None,
+    }
+}
+
 /// Called from the assembly `isr_common` handler with a pointer to the
-/// full interrupt frame on the stack.
+/// full interrupt frame on the stack. Returns the kernel stack pointer that
+/// `isr_common` restores and returns through: the same frame, or another
+/// process's frame after a faulting user process was terminated.
+///
+/// An exception raised in ring 3 by a process other than init terminates
+/// that process only, with status 128 + signal (139 for SIGSEGV), as if
+/// it had received the signal with its default action; installed handlers
+/// are not run for these synchronous faults. Exceptions in ring 0, in init,
+/// or without a user-attributable cause print the full dump and halt.
 #[no_mangle]
-pub extern "C" fn interrupt_handler(frame: &InterruptFrame) {
+pub extern "C" fn interrupt_handler(frame: &InterruptFrame) -> u64 {
     let mut serial = SerialPort::new();
     serial.init();
 
@@ -451,6 +472,31 @@ pub extern "C" fn interrupt_handler(frame: &InterruptFrame) {
     } else {
         "Unknown"
     };
+
+    let pid = crate::process::current_pid();
+    if frame.cs & 3 == 3 && pid > 1 {
+        if let Some(sig) = user_fault_signal(int_no) {
+            let cr2: u64 = if int_no == 14 {
+                let v: u64;
+                unsafe { core::arch::asm!("mov {}, cr2", out(reg) v) };
+                v
+            } else {
+                0
+            };
+            let _ = write!(
+                serial,
+                "VIBIX: PID {} killed by signal {}: {} (#{}) at RIP 0x{:x}, CR2 0x{:x}, error 0x{:x}\n",
+                pid, sig, name, int_no, frame.rip, cr2, frame.err_code
+            );
+            // mark_zombie prints the exit line, closes descriptors and wakes
+            // the parent; the parent's waitpid frees the address space and
+            // kernel stack. This handler runs on the dead process's kernel
+            // stack (TSS rsp0) with interrupts off (interrupt gate), so
+            // switching away like exit() does is safe.
+            crate::process::mark_zombie(pid, 128 + sig);
+            return crate::process::scheduler_switch_exit(frame as *const InterruptFrame as u64);
+        }
+    }
 
     serial.writestrs(&["\n========================================\n"]);
     serial.writestrs(&["VIBIX: EXCEPTION: "]);
