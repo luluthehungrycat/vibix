@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-09: CI runner image
+
+- `.github/workflows/rust.yml` runs on `ubuntu-latest`, whose image no longer has the
+  `qemu-kvm` package; `apt-get install` failed with "no installation candidate" before any
+  build step. The job installs `qemu-system-x86` alone (it provides the KVM-capable
+  `qemu-system-x86_64`). `ci.yml` pins `ubuntu-24.04` and is unchanged.
+
 ## 2026-10-19
 
 ### Preserve syscall results across scheduler diversion
