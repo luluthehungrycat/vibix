@@ -6,6 +6,8 @@
   vbfs.py tree IMAGE                  every path below the root, depth first
   vbfs.py cat IMAGE PATH              write a file's bytes to stdout
   vbfs.py df IMAGE                    blocks, free blocks, free inodes
+  vbfs.py check IMAGE                 the kernel's mount check, read-only; exit 1
+                                      unless the image is fully clean
 
 The format is specified at the top of kernel_rust/src/vfs/diskfs.rs. This
 tool only formats images and reads them back: guests write them.
@@ -94,6 +96,71 @@ class Image:
         inodes = sum(1 for i in range(2, self.inodes) if self.inode(i)[0] == 0)
         return blocks, inodes
 
+    def check(self):
+        """The kernel's mount check (diskfs.rs check_and_repair), without
+        repairing. Returns (fatal error or None, counts of what the kernel
+        would repair or keep: blocks_marked, entries_removed, orphan_inodes,
+        leaked_blocks)."""
+        report = dict(blocks_marked=0, entries_removed=0, orphan_inodes=0, leaked_blocks=0)
+        bitmap = self.data[BLOCK:2 * BLOCK]
+        used = lambda b: bitmap[b // 8] >> (b % 8) & 1
+        seen = set()
+
+        def claim(b):
+            if b == 0:
+                return None
+            if not self.data_start <= b < self.blocks:
+                return "block pointer outside the data area"
+            if b in seen:
+                return "a block is referenced twice"
+            seen.add(b)
+            if not used(b):
+                report["blocks_marked"] += 1
+            return None
+
+        live = {}
+        for ino in range(1, self.inodes):
+            mode, size, direct, indirect = self.inode(ino)
+            if mode == 0:
+                continue
+            kind = mode & 0o170000
+            if kind not in (S_IFDIR, S_IFREG):
+                return "inode with an unknown file type", report
+            if size > (NDIRECT + BLOCK // 4) * BLOCK or (kind == S_IFDIR and size % DIRENT):
+                return "impossible inode size", report
+            pointers = list(direct)
+            if indirect:
+                pointers.append(indirect)
+                if not self.data_start <= indirect < self.blocks:
+                    return "block pointer outside the data area", report
+                pointers += struct.unpack_from(f"<{BLOCK // 4}I", self.data, indirect * BLOCK)
+            for b in pointers:
+                error = claim(b)
+                if error:
+                    return error, report
+            live[ino] = kind
+        refs = {}
+        for ino, kind in live.items():
+            if kind != S_IFDIR:
+                continue
+            for _name, child in self.entries(ino):
+                if child >= self.inodes or child == self.root:
+                    return "bad directory entry", report
+                if child not in live:
+                    report["entries_removed"] += 1
+                else:
+                    refs[child] = refs.get(child, 0) + 1
+        for ino in live:
+            if ino == self.root:
+                continue
+            if refs.get(ino, 0) > 1:
+                return "an inode has more than one name", report
+            if refs.get(ino, 0) == 0:
+                report["orphan_inodes"] += 1
+        report["leaked_blocks"] = sum(1 for b in range(self.data_start, self.blocks)
+                                      if used(b) and b not in seen)
+        return None, report
+
     def tree(self, ino=None, prefix=""):
         ino = self.root if ino is None else ino
         for name, child in sorted(self.entries(ino)):
@@ -107,7 +174,7 @@ class Image:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("mkfs", "ls", "tree", "cat", "df"))
+    parser.add_argument("command", choices=("mkfs", "ls", "tree", "cat", "df", "check"))
     parser.add_argument("image", type=Path)
     parser.add_argument("path", nargs="?", default="/")
     parser.add_argument("--size-mib", type=int, default=16)
@@ -126,6 +193,10 @@ def main():
             print(line)
     elif args.command == "cat":
         sys.stdout.buffer.write(img.contents(img.lookup(args.path)))
+    elif args.command == "check":
+        error, report = img.check()
+        print(f"error: {error}" if error else "no fatal inconsistency", report)
+        sys.exit(1 if error or any(report.values()) else 0)
     else:
         blocks, inodes = img.free()
         print(f"{img.blocks} blocks of {img.block_size} bytes, {blocks} free, {inodes} inodes free")

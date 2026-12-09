@@ -21,6 +21,7 @@ import os
 import re
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -772,6 +773,66 @@ def reboot_scenario(guest: Guest, log, phase: int):
     return len(seen)
 
 
+CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks and (\d+) stale entries; "
+                        r"(\d+) orphan inodes, (\d+) leaked blocks kept")
+
+
+def damage(src: Path, dst: Path, kind: str):
+    """Copy boot 1's disk and damage it the way a hostile image or a power
+    loss could. Test-only: writes raw bytes at the offsets diskfs.rs defines."""
+    img = vbfs.Image(src)
+    data = bytearray(img.data)
+    inode_off = lambda ino: img.inode_start * vbfs.BLOCK + ino * vbfs.INODE_SIZE
+    notes, readme = img.lookup("/notes"), img.lookup("/docs/readme")
+    notes_block, readme_block = img.inode(notes)[2][0], img.inode(readme)[2][0]
+    clear_bit = lambda b: data.__setitem__(vbfs.BLOCK + b // 8, data[vbfs.BLOCK + b // 8] & ~(1 << (b % 8)))
+    if kind == "shared":      # /notes reads /docs/readme's block
+        struct.pack_into("<I", data, inode_off(notes) + 8, readme_block)
+        clear_bit(notes_block)
+    elif kind == "unmarked":  # /notes' block is free in the bitmap
+        clear_bit(notes_block)
+    elif kind == "stale":     # /docs/readme's inode was freed, its entry kept
+        data[inode_off(readme):inode_off(readme) + vbfs.INODE_SIZE] = bytes(vbfs.INODE_SIZE)
+        clear_bit(readme_block)
+    dst.write_bytes(data)
+
+
+def damaged_scenario(guest: Guest, log, kind: str):
+    """Boot one damaged copy of boot 1's disk."""
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+    t0 = time.monotonic()
+    seen = set()
+    step(f"damaged disk ({kind}): mount check")
+    boot(guest)
+    if kind == "shared":
+        line = "VIBIX: /data: not mounted: inconsistent: a block is referenced twice"
+        expect(line in guest.text, f"a block shared by two files must be refused: {line!r} missing")
+        check_refused(guest, "echo x > /data/f", ["vish: /data/f: Read-only file system"])
+    else:
+        m = CHECK_LINE.search(guest.text)
+        expect(m is not None, f"damaged disk ({kind}): no check line")
+        counts = tuple(int(g) for g in m.groups())
+        want = (1, 0, 0, 0) if kind == "unmarked" else (0, 1, 0, 0)
+        expect(counts == want, f"damaged disk ({kind}): check reported {counts}, expected {want}")
+        if kind == "unmarked":
+            # The re-marked block stays /notes': a new file must not get it.
+            check_external(guest, "echo new file > /data/new", [], 0, seen)
+            check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+            check_external(guest, "cat /data/new", ["new file"], 0, seen)
+        else:
+            check_external(guest, "ls /data/docs", [], 0, seen)
+            check_external(guest, "rmdir /data/docs", [], 0, seen)
+    poweroff(guest, log, seen)
+    return len(seen)
+
+
+def host_check(disk: Path, label: str, log):
+    error, report = vbfs.Image(disk).check()
+    expect(error is None and not any(report.values()),
+           f"host check of the disk after {label}: {error or report}")
+
+
 def host_view(disk: Path, after: int, log):
     """Supplementary: the host reads the image the guest wrote with vbfs.py
     (format and layout agree between kernel and host tool)."""
@@ -782,6 +843,7 @@ def host_view(disk: Path, after: int, log):
     expect(tree == HOST_TREE[after], f"host view after boot {after}: expected {HOST_TREE[after]}, got {tree}")
     expected_free = AFTER_BOOT1 if after == 1 else AFTER_BOOT2
     expect(free == expected_free, f"host view after boot {after}: free {free}, expected {expected_free}")
+    host_check(disk, f"boot {after}", log)
 
 
 def main() -> int:
@@ -821,8 +883,23 @@ def main() -> int:
             guest.stop()
             if phase < 3:
                 host_view(disk, phase, log)
+            if phase == 1:
+                # Damaged copies of boot 1's disk; boots 2 and 3 use the original.
+                for kind in ("shared", "unmarked", "stale"):
+                    copy = disk.with_name(f"{disk.stem}-{kind}.img")
+                    damage(disk, copy, kind)
+                    guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=copy)
+                    guests.append(guest)
+                    guest.start()
+                    launched += damaged_scenario(guest, log, kind)
+                    guest.stop()
+                    if kind != "shared":
+                        host_check(copy, f"the {kind} repair boot", log)
+            if phase == 3:
+                host_check(disk, "boot 3", log)
         verdict, code = "PASS", 0
-        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk")
+        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk "
+            f"and 3 boots of damaged copies")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
         if guests:
@@ -830,7 +907,7 @@ def main() -> int:
     finally:
         for phase, guest in enumerate(guests, 1):
             guest.stop()
-            path = log_path if phase == 1 else log_path.with_name(f"{log_path.stem}-boot{phase}{log_path.suffix}")
+            path = log_path if phase == 1 else log_path.with_name(f"{log_path.stem}-run{phase}{log_path.suffix}")
             path.write_bytes(bytes(guest.output))
             print(f"serial log: {path}")
         with open(log_path.with_suffix(".steps"), "w") as fh:
