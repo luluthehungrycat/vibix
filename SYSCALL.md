@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.7  
+**Version:** 2.8  
 **Status:** Stable  
 **Last updated:** 2026-12-09
 
@@ -134,9 +134,11 @@ syscall             ; ⟶ rax = bytes written
 | 33 | `rmdir`    | `int rmdir(const char *path)`                                 | ✅     |
 | 34 | `ioctl`    | `int ioctl(int fd, unsigned long request, void *arg)`         | ✅ TTY |
 | 35 | `rename`   | `int rename(const char *old, const char *new)`                | ✅     |
+| 36 | `setpgid`  | `int setpgid(int pid, int pgid)`                              | ✅     |
+| 37 | `getpgid`  | `int getpgid(int pid)`                                        | ✅     |
 
 Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
-documented here; 36–63 are reserved for future expansion.
+documented here; 38–63 are reserved for future expansion.
 
 ---
 
@@ -156,6 +158,7 @@ indicates an error, and `errno` contains the specific error code.
 |------|-----------------|--------------------------------------|
 | 1    | `EPERM`         | Operation not permitted              |
 | 2    | `ENOENT`        | No such file or directory            |
+| 3    | `ESRCH`         | No such process                      |
 | 5    | `EIO`           | I/O error (disk transfer failed, or a VBFS block pointer is out of range) |
 | 9    | `EBADF`         | Bad file descriptor                  |
 | 11   | `EAGAIN`        | The call blocked; retry it (see [Blocking calls](#blocking-calls)) |
@@ -285,7 +288,16 @@ reaped, so a pipe reader sees end of file as soon as the last writer is gone.
 blocking wait, so callers loop (see [10 — waitpid](#10--waitpid)). A shell waits
 for the exact PID it forked and reports that child's code as its `$?`.
 
-**Signals from the tty:** Ctrl-C while a process is blocked reading the tty
+**Signals from the tty:** when the terminal has a foreground process group
+(`ioctl` TIOCSPGRP) with a live member, Ctrl-C sends SIGINT to every live
+member of that group, whatever each one is doing (reading the tty, a pipe,
+or computing), wakes the blocked ones and discards pending terminal input.
+A shell gives each pipeline its own group and makes it the foreground for
+the pipeline's lifetime, so Ctrl-C stops the whole job and not the shell.
+PID 1 is never signalled this way.
+
+Without a foreground group (or once it has no live member), the older rule
+applies: Ctrl-C while a process is blocked reading the tty
 sends SIGINT to that reader, discards pending terminal input, and wakes the
 reader without queuing data. With the default action the reader exits with
 status 130. With no blocked reader, Ctrl-C queues a newline instead. Ctrl-D on
@@ -1132,9 +1144,16 @@ descriptor's vnode, which checks `arg` itself. The terminal understands:
 - `TCGETS` (0x5401), `TCSETS`/`TCSETSW`/`TCSETSF` (0x5402–0x5404): the same
   60-byte termios as `tcgetattr`/`tcsetattr`; `TCSETSF` also discards unread
   input.
+- `TIOCGPGRP` (0x540F): writes the foreground process group as a 4-byte
+  unsigned integer (0 = none).
+- `TIOCSPGRP` (0x5410): reads a 4-byte group ID and makes it the foreground
+  group, which receives Ctrl-C (see "Signals from the tty"). The group must
+  have a live member; 0 clears the foreground group. There is one terminal
+  and one user, so any process may set it.
 
 **Return:** 0, or `-EBADF`, `-ENOTTY` (no ioctl for this descriptor or an
-unknown request), `-EFAULT` (bad `arg`).
+unknown request), `-EFAULT` (bad `arg`), `-EPERM` (TIOCSPGRP: no live
+process in that group).
 
 ---
 
@@ -1170,10 +1189,42 @@ inode (kept and reported). The file's data is never lost by a rename.
 
 ---
 
+### 36 — setpgid
+
+```c
+int setpgid(int pid, int pgid);
+```
+
+**Description:** Puts process `pid` (0 = the caller) into process group
+`pgid` (0 = a new group whose ID is `pid`). Every process starts in its
+parent's group (`fork` copies it); PID 1 is group 1. The target must be the
+caller or one of its children and not PID 1. A group other than the target's
+own ID must already exist with a live member that is the caller or one of its
+children, so a shell can collect the stages of one pipeline. Both the shell
+and the child may make the same call; the second one changes nothing.
+
+**Return:** 0, or `-ESRCH` (3: no such process, not the caller or its child,
+already exited, or PID 1), `-EPERM` (1: no such group to join).
+
+---
+
+### 37 — getpgid
+
+```c
+int getpgid(int pid);
+```
+
+**Description:** Returns the process group of `pid` (0 = the caller).
+
+**Return:** the group ID, or `-ESRCH` (no such live process).
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-09 | 2.8     | setpgid (36), getpgid (37); ioctl TIOCGPGRP/TIOCSPGRP; Ctrl-C signals every member of the terminal's foreground group |
 | 2026-12-09 | 2.7     | rename (35), EXDEV; VBFS mount check removes a second name left by an interrupted rename instead of refusing the disk |
 | 2026-12-09 | 2.6     | Persistent VBFS at /data on the ATA disk (open/unlink/mkdir/rmdir; EIO); a CPU exception in ring 3 terminates only that process (status 128 + signal) |
 | 2026-12-08 | 2.5     | ioctl (34): TIOCGWINSZ and TCGETS/TCSETS* on the terminal; memory layout corrected (flat stack after the image, brk from 0x5000000) |

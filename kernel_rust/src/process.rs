@@ -51,6 +51,9 @@ pub struct Process {
     pub kernel_rsp: u64,
     pub kernel_stack_base: u64,
     pub parent_pid: u64,
+    /// Process group (job). fork inherits it; setpgid (36) changes it.
+    /// Ctrl-C signals the terminal's foreground group (vfs/tty.rs).
+    pub pgid: u64,
     pub exit_code: u64,
     pub wait_for_pid: u64,
     /// Kernel object this process sleeps on while Blocked in a pipe read or
@@ -422,6 +425,87 @@ pub fn process_mut_if(pid: u64) -> Option<&'static mut Process> {
         }
         None
     }
+}
+
+/// setpgid(pid, pgid) (syscall 36): put `pid` (0 = the caller), which must
+/// be the caller or one of its children, into group `pgid` (0 = its own
+/// PID). The group must be the target's own PID (a new group) or an existing
+/// group that has a live member which is the caller or one of its children.
+/// Returns 0, -ESRCH (3) or -EPERM (1).
+pub fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64) -> u64 {
+    let caller = current_pid();
+    let target = if pid == 0 { caller } else { pid };
+    let pgid = if pgid == 0 { target } else { pgid };
+    let ok_target = match process_mut_if(target) {
+        Some(p) => p.state != ProcessState::Zombie && (p.pid == caller || p.parent_pid == caller),
+        None => false,
+    };
+    if !ok_target || target <= 2 {
+        return (-3i64) as u64;
+    }
+    if pgid != target {
+        let mut joinable = false;
+        unsafe {
+            for slot in PROCESS_TABLE.slots.iter() {
+                if let Some(p) = slot {
+                    if p.pgid == pgid && p.state != ProcessState::Zombie
+                        && (p.pid == caller || p.parent_pid == caller) && p.pid > 2
+                    {
+                        joinable = true;
+                    }
+                }
+            }
+        }
+        if !joinable {
+            return (-1i64) as u64;
+        }
+    }
+    if let Some(p) = process_mut_if(target) {
+        p.pgid = pgid;
+    }
+    0
+}
+
+/// getpgid(pid) (syscall 37): the group of `pid` (0 = the caller), or -ESRCH.
+pub fn sys_getpgid(pid: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+    let target = if pid == 0 { current_pid() } else { pid };
+    match process_mut_if(target) {
+        Some(p) if p.state != ProcessState::Zombie => p.pgid,
+        _ => (-3i64) as u64,
+    }
+}
+
+/// Whether group `pgid` has a live user process other than PID 1.
+pub fn group_alive(pgid: u64) -> bool {
+    unsafe {
+        PROCESS_TABLE.slots.iter().flatten()
+            .any(|p| p.pgid == pgid && p.pid > 2 && p.state != ProcessState::Zombie)
+    }
+}
+
+/// Raise `sig` in every live member of group `pgid` and wake the blocked
+/// ones (their call returns -EAGAIN and the signal is taken on the way back
+/// to user mode). PID 1 and the idle task are never signalled this way.
+/// Returns how many processes were signalled.
+pub fn signal_group(pgid: u64, sig: u64) -> usize {
+    let mut count = 0;
+    unsafe {
+        for slot in PROCESS_TABLE.slots.iter_mut() {
+            if let Some(p) = slot {
+                if p.pgid == pgid && p.pid > 2 && p.state != ProcessState::Zombie {
+                    p.sig_pending |= 1 << sig;
+                    if p.state == ProcessState::Blocked {
+                        p.state = ProcessState::Ready;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            core::ptr::write_volatile(&raw mut should_schedule, 1);
+        }
+    }
+    count
 }
 
 /// Mark a process as a zombie and wake its parent when that parent is blocked
@@ -1032,6 +1116,7 @@ pub fn spawn_init(pmm: &mut PmmAllocator) -> u64 {
         kernel_rsp: krsp,
         kernel_stack_base: kstack_page as u64,
         parent_pid: 0,
+        pgid: 1,
         exit_code: 0,
         wait_for_pid: 0,
         wait_channel: 0,
@@ -1139,6 +1224,7 @@ pub fn spawn_init(pmm: &mut PmmAllocator) -> u64 {
         kernel_rsp: idle_krsp,
         kernel_stack_base: idle_kstack as u64,
         parent_pid: 0,
+        pgid: 2,
         exit_code: 0,
         wait_for_pid: 0,
         wait_channel: 0,
@@ -1456,6 +1542,7 @@ pub extern "C" fn scheduler_switch_exit(current_rsp: u64) -> u64 {
 pub fn sys_fork() -> i64 {
     let parent_pid = current_pid();
     let parent = process(parent_pid);
+    let parent_pgid = parent.pgid;
 
     // Allocate new kernel stack for child
     let child_kstack = {
@@ -1513,6 +1600,7 @@ pub fn sys_fork() -> i64 {
                     kernel_rsp: child_krsp,
                     kernel_stack_base: child_base,
                     parent_pid: parent_pid,
+                    pgid: parent_pgid,
                     exit_code: 0,
                     wait_for_pid: 0,
                     wait_channel: 0,

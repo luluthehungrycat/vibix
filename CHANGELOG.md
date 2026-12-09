@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-09 (night, gate 3): process groups, Ctrl-C per job, shell parameters
+
+### Kernel (branch `claude/pgrp-sigint`)
+- Process groups: `setpgid` (36), `getpgid` (37), ESRCH (3). fork inherits the group; PID 1
+  is group 1. ioctl TIOCSPGRP/TIOCGPGRP (0x5410/0x540F) set and read the terminal's
+  foreground group.
+- Ctrl-C with a live foreground group sends SIGINT to every member and wakes the blocked
+  ones, so a pipeline whose stages read pipes or nothing (`yes | head -n 999999999 > /dev/null`)
+  stops; before, only a stage blocked on the tty was signalled and such a job ran forever.
+  Without a foreground group the old rule (SIGINT to the blocked tty reader) still applies.
+
+### VISH (branch `claude/job-pgrp`)
+- Each pipeline is one process group made the foreground for its lifetime; the shell takes
+  the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
+  shell keeps running.
+- `$NAME`, `${NAME}` and `$?` are expanded outside single quotes, without word splitting;
+  `${` with a bad name is a "bad substitution" parse error (status 2), an unset variable as a
+  redirection target is "ambiguous redirect".
+
+### Integration
+- New steps: parameters and quoting (`$?` after a failure, after a parse error, values with
+  spaces and `|`), PATH changes (`export PATH=/nowhere` makes `echo` not found, `$PATH:/bin`
+  restores it), Ctrl-C of 2- and 3-stage jobs with constant page count, Ctrl-Z and a trailing
+  `&` leave the job in the foreground (job control is deferred, see ROADMAP).
+- `/bin/fds` probe (`integration/fds.asm`) prints a child's open descriptors: `0 1 2` alone,
+  in pipelines and under redirections. Negative controls: without exec closing descriptors
+  above 2 the run fails with `'fds | cat': got ['0 1 2 3 4']`; the previous VISH (no
+  process groups) with the new kernel times out on the first Ctrl-C of `yes | head`.
+- KVM: `PASS: 365 external commands`.
+
 ## 2026-12-09 (night): boot race between the first tick and the first switch
 
 ### Kernel (branch `claude/boot-irq-race`)

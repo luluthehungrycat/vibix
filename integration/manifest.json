@@ -38,6 +38,12 @@
       "build": ["nasm", "-f", "bin", "-o", "integration/out/fault.bin", "integration/fault.asm"],
       "output": "integration/out/fault.bin",
       "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for user faults)"
+    },
+    "fds": {
+      "repo": "vibix",
+      "build": ["nasm", "-f", "bin", "-o", "integration/out/fds.bin", "integration/fds.asm"],
+      "output": "integration/out/fds.bin",
+      "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for descriptor ownership)"
     }
   },
   "initramfs": [
@@ -58,7 +64,8 @@
     {"path": "bin/mv", "artifact": "gvibu"},
     {"path": "bin/edit", "artifact": "gvibu"},
     {"path": "bin/fault", "artifact": "fault"},
-    {"path": "bin/holdopen", "artifact": "holdopen"}
+    {"path": "bin/holdopen", "artifact": "holdopen"},
+    {"path": "bin/fds", "artifact": "fds"}
   ],
   "files": [
     {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}

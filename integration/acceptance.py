@@ -291,6 +291,42 @@ def run_keys(guest: Guest, keys: bytes, exits_expected: int, timeout: float = 10
     return body, exits
 
 
+def interrupt_job(guest: Guest, command: str, stages: int, seen: set, running: float = 1.0,
+                  ignored: bytes = b""):
+    """Start a job that runs until interrupted, press Ctrl-C after `running`
+    seconds, and require every stage to die of SIGINT (status 130) while the
+    shell itself keeps running (VIBIT reaps nothing) and prompts again.
+    `ignored` keys are typed first and must leave every stage running."""
+    start = len(guest.text)
+    guest.send(command)
+    end = time.monotonic() + running
+    while time.monotonic() < end:
+        guest.pump(0.05)
+    if ignored:
+        guest.conn.sendall(ignored)
+        end = time.monotonic() + running
+        while time.monotonic() < end:
+            guest.pump(0.05)
+    expect(not EXIT_LINE.search(guest.text[start:]), f"{command!r}: a stage ended before Ctrl-C")
+    guest.conn.sendall(b"\x03")
+    segment = guest.wait_for(
+        f"every stage of {command!r} and a new prompt after Ctrl-C",
+        lambda t: t[start:] if len(EXIT_LINE.findall(t[start:])) >= stages
+        and t[start:].endswith(PROMPT) else None, 10)
+    # The whole prompt, trailing space included, must be in before the next
+    # command is typed, or that space lands in the next command's echo.
+    guest.settle(0.3)
+    segment = guest.text[start:]
+    expect(segment.endswith(PROMPT), f"{command!r}: output continued after the prompt: {segment[-80:]!r}")
+    exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
+    expect([code for _, code in exits] == [130] * stages,
+           f"{command!r}: every stage must exit with 130 after Ctrl-C, got {exits!r}")
+    expect("VIBIT: reaped child" not in segment, f"{command!r}: Ctrl-C of a job killed the shell")
+    for pid, _ in exits:
+        expect(pid not in seen, f"{command!r}: PID {pid} was reported twice")
+        seen.add(pid)
+
+
 def check_refused(guest: Guest, command: str, lines):
     """The shell reports an error and starts no process."""
     out, exits = guest.run(command)
@@ -373,6 +409,43 @@ def scenario(guest: Guest, log):
     check_external(guest, "nosuchcmd --flag", ["nosuchcmd: command not found"], 127, seen)
     check_external(guest, "echo still alive", ["still alive"], 0, seen)
     check_external(guest, "printenv NOT_SET_ANYWHERE", [], 1, seen)
+
+    step("parameters, quoting and PATH lookup in the shell")
+    check_external(guest, "echo $?", ["1"], 0, seen)
+    check_external(guest, "nosuchcmd", ["nosuchcmd: command not found"], 127, seen)
+    check_external(guest, "echo $? ${?}", ["127 127"], 0, seen)
+    # Values are one word and never re-parsed: the double space survives
+    # unquoted, and `|` inside a value is text, not a pipeline.
+    check_external(guest, "echo $HOME ${GREETING}x \"$GREETING\" '$HOME' \\$HOME",
+                   ["/ hello  worldx hello  world $HOME $HOME"], 0, seen)
+    out, exits = guest.run("export BAR='a | b'")
+    expect(out == [] and exits == [], f"export BAR: {out!r} {exits!r}")
+    check_external(guest, "echo $BAR", ["a | b"], 0, seen)
+    # Unset or empty expansions vanish unless quoted; a lone `$` is literal.
+    check_external(guest, "echo $NOT_SET_ANYWHERE end $ 5$", ["end $ 5$"], 0, seen)
+    check_external(guest, "echo a\\ \\ b \"\" c", ["a  b  c"], 0, seen)
+    check_refused(guest, "echo ${bad", ["parse error: bad substitution"])
+    check_external(guest, "echo $?", ["2"], 0, seen)
+    check_refused(guest, "echo x > $NOT_SET_ANYWHERE", ["parse error: ambiguous redirect"])
+    # PATH is read on every lookup: without /bin only absolute names run.
+    out, exits = guest.run("export PATH=/nowhere")
+    expect(out == [] and exits == [], f"export PATH: {out!r} {exits!r}")
+    check_external(guest, "echo hi", ["echo: command not found"], 127, seen)
+    check_external(guest, "/bin/printenv PATH", ["/nowhere"], 0, seen)
+    out, exits = guest.run("export PATH=$PATH:/bin")
+    expect(out == [] and exits == [], f"export PATH: {out!r} {exits!r}")
+    check_external(guest, "printenv PATH", ["/nowhere:/bin"], 0, seen)
+    out, exits = guest.run("export PATH=/bin")
+    expect(out == [] and exits == [], f"export PATH: {out!r} {exits!r}")
+
+    step("descriptor ownership: children see only 0, 1 and 2")
+    check_external(guest, "fds", ["0 1 2"], 0, seen)
+    check_pipeline(guest, "fds | cat", ["0 1 2"], [0, 0], seen)
+    check_pipeline(guest, "echo x | fds | cat", ["0 1 2"], [0, 0, 0], seen)
+    check_pipeline(guest, "fds < /etc/motd 2>&1 | cat | cat", ["0 1 2"], [0, 0, 0], seen)
+    check_external(guest, "fds > /tmp/fds 2>> /tmp/fds", [], 0, seen)
+    check_external(guest, "cat /tmp/fds", ["0 1 2"], 0, seen)
+    check_external(guest, "rm /tmp/fds", [], 0, seen)
 
     step("pipelines between external programs")
     check_pipeline(guest, "echo hello world | wc", ["      1       2      12"], [0, 0], seen)
@@ -472,7 +545,7 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "holdopen", "ls", "mkdir", "mv",
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "fds", "head", "holdopen", "ls", "mkdir", "mv",
                                       "printenv", "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
@@ -729,6 +802,23 @@ def scenario(guest: Guest, log):
     stray = guest.text[first_prompt_end:]
     expect(stray == "", f"respawned shell consumed input nobody typed: {stray!r}")
     check_external(guest, "echo after interrupt", ["after interrupt"], 0, seen)
+
+    step("Ctrl-C interrupts every stage of the foreground job; the shell survives")
+    check_external(guest, "echo before jobs", ["before jobs"], 0, seen)
+    base_pages = guest.reaps[-1][1]
+    interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen)   # no stage reads the tty
+    interrupt_job(guest, "cat | wc -l", 2, seen)                            # only the first one does
+    interrupt_job(guest, "yes | cat | wc -c", 3, seen)
+    # Job control is deferred (ROADMAP): Ctrl-Z stops nothing and the job
+    # keeps its terminal; `&` is an ordinary argument and the job still runs
+    # in the foreground, where Ctrl-C reaches it.
+    interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen, ignored=b"\x1a")
+    check_external(guest, "echo job &", ["job &"], 0, seen)
+    interrupt_job(guest, "yes > /dev/null &", 1, seen)
+    check_external(guest, "echo after jobs", ["after jobs"], 0, seen)
+    after_pages = guest.reaps[-1][1]
+    expect(after_pages == base_pages,
+           f"interrupted jobs must return every page: {base_pages} before, {after_pages} after")
 
     step("poweroff through VIBIT")
     poweroff(guest, log, seen)
