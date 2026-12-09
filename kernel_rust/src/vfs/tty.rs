@@ -3,8 +3,13 @@
 //
 // Provides a line-discipline layer over the keyboard (input) and serial port
 // (output). In canonical mode (the default) characters are accumulated into
-// a line buffer, with support for backspace, Ctrl+C line discard, and local
-// echo. Completed lines are moved to a ring buffer for read().
+// a line buffer, with support for backspace, Ctrl+C line discard, Ctrl+D
+// end-of-file, and local echo. Completed lines are moved to a ring buffer for
+// read().
+//
+// read() follows the blocking contract in SYSCALL.md: with no completed input
+// it blocks the caller and returns -EAGAIN (retry after the wakeup); it
+// returns 0 only for Ctrl+D on an empty line (end of file).
 //
 // The keyboard IRQ handler no longer echoes — all echo is delegated here so
 // that backspace and other line-discipline processing works correctly.
@@ -43,6 +48,9 @@ pub struct Tty {
 
     /// PID of process blocked waiting for TTY input (0 = none).
     waiting_pid: u64,
+
+    /// Ctrl+D was typed on an empty line: the next read() returns 0 once.
+    eof_pending: bool,
 }
 
 //==============================================================================
@@ -64,6 +72,7 @@ impl Tty {
             echo: true,
             canonical: true,
             waiting_pid: 0,
+            eof_pending: false,
         }
     }
 
@@ -108,6 +117,7 @@ impl Tty {
         match c {
             0x08 | 0x7F => self.handle_backspace(),
             0x03 => self.handle_ctrlc(),
+            0x04 => self.handle_ctrld(),
             b'\r' | b'\n' => self.handle_enter(),
             0x09 => self.handle_tab(),
             0x1b => {
@@ -161,10 +171,10 @@ impl Tty {
                 // SIGINT discards pending terminal input.  Wake the reader
                 // without queueing a byte: if SIGINT terminates it, a newline
                 // left in the ring would be consumed by the next reader (for
-                // example a respawned shell, which treats an empty line as
-                // EOF).  A reader that survives (SIG_IGN or a handler) sees a
-                // zero-byte read and blocks again.
+                // example a respawned shell).  A reader that survives
+                // (SIG_IGN or a handler) resumes with -EAGAIN and blocks again.
                 self.tail = self.head;
+                self.eof_pending = false;
                 self.waiting_pid = 0;
                 if let Some(proc) = crate::process::process_mut_if(reader_pid) {
                     if proc.state == crate::process::ProcessState::Blocked {
@@ -187,6 +197,20 @@ impl Tty {
         // No blocked reader received SIGINT: publish a newline through the
         // normal completed-input path so the next reader starts a fresh line.
         self.push_byte(b'\n');
+    }
+
+    /// Ctrl+D: on an empty line, report end of file to the next read();
+    /// otherwise publish the partial line without a newline (POSIX VEOF).
+    fn handle_ctrld(&mut self) {
+        if self.line_len == 0 {
+            self.eof_pending = true;
+            self.wake_reader();
+            return;
+        }
+        for i in 0..self.line_len {
+            self.push_byte(self.line[i]);
+        }
+        self.line_len = 0;
     }
 
     fn handle_enter(&mut self) {
@@ -234,7 +258,11 @@ impl Tty {
             self.buf[self.head] = b;
             self.head = next;
         }
-        // Wake any process blocked waiting for TTY input
+        self.wake_reader();
+    }
+
+    /// Wake the process blocked waiting for TTY input, if any.
+    fn wake_reader(&mut self) {
         if self.waiting_pid != 0 {
             let pid = self.waiting_pid;
             self.waiting_pid = 0;
@@ -269,9 +297,9 @@ impl Tty {
     /// Read from the completed-lines buffer.
     ///
     /// First processes any pending keyboard/serial input through the line
-    /// discipline.  Returns 0 if no complete line is available yet
-    /// (non-blocking).
-    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+    /// discipline.  Returns the bytes copied, 0 for a pending Ctrl+D (end of
+    /// file), or -EAGAIN after blocking the caller until input arrives.
+    pub fn read(&mut self, buf: &mut [u8]) -> isize {
         self.process_input();
 
         // If data available, return it
@@ -290,7 +318,12 @@ impl Tty {
                     self.waiting_pid,
                 );
             }
-            return count;
+            return count as isize;
+        }
+
+        if self.eof_pending {
+            self.eof_pending = false;
+            return 0;
         }
 
         // No data — block the current process until input arrives.
@@ -310,7 +343,7 @@ impl Tty {
         if cfg!(feature = "debug") {
             debug_marker("read", crate::process::current_pid(), 0, self.waiting_pid);
         }
-        0
+        -(EAGAIN as isize)
     }
 
     /// Write to serial output.
@@ -378,7 +411,7 @@ unsafe fn tty_close(_vnode: *mut Vnode) -> i32 {
 unsafe fn tty_read(_vnode: *mut Vnode, buf: *mut u8, len: usize, _offset: &mut u64) -> isize {
     let tty = &mut *core::ptr::addr_of_mut!(TTY);
     let slice = core::slice::from_raw_parts_mut(buf, len);
-    tty.read(slice) as isize
+    tty.read(slice)
 }
 
 unsafe fn tty_write(_vnode: *mut Vnode, buf: *const u8, len: usize, _offset: &mut u64) -> isize {
@@ -412,4 +445,113 @@ pub unsafe fn tty_ioctl(_vnode: *mut Vnode, request: u64, arg: u64) -> i32 {
         0x5402 => 0,
         _ => -ENOTTY,
     }
+}
+
+//==============================================================================
+// DEBUG-only deterministic Ctrl-C ownership fixture (make test_tty_sigint)
+//==============================================================================
+
+/// Scratch line discipline for the fixture, so the live TTY is never touched.
+#[cfg(feature = "debug")]
+static mut TEST_TTY: Tty = Tty::new();
+
+/// Exercise `handle_ctrlc` against the four ownership cases and print one
+/// `TTY TEST:` line per case. `live_pid` must name an existing process; its
+/// state and pending signals are restored afterwards. Runs with interrupts
+/// disabled before the scheduler starts.
+#[cfg(feature = "debug")]
+pub fn self_test_ctrlc(serial: &mut crate::serial::SerialPort, live_pid: u64) -> bool {
+    use crate::process::{process_mut_if, ProcessState};
+    let flags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nostack));
+    }
+    let saved_schedule = unsafe { core::ptr::read_volatile(&raw const crate::process::should_schedule) };
+    let (saved_state, saved_pending) = match process_mut_if(live_pid) {
+        Some(proc) => (proc.state, proc.sig_pending),
+        None => {
+            serial.writestrs(&["TTY TEST: live process missing FAIL\n"]);
+            return false;
+        }
+    };
+    let sigint = 1u64 << crate::signal::SIGINT;
+    let tty = unsafe { &mut *core::ptr::addr_of_mut!(TEST_TTY) };
+
+    // Reset the scratch discipline to "user typed abc, no newline yet".
+    fn prime(tty: &mut Tty, waiting_pid: u64) {
+        *tty = Tty::new();
+        tty.echo = false;
+        tty.line[..3].copy_from_slice(b"abc");
+        tty.line_len = 3;
+        tty.waiting_pid = waiting_pid;
+    }
+    fn only_newline_queued(tty: &Tty) -> bool {
+        (tty.head + BUF_SIZE - tty.tail) % BUF_SIZE == 1 && tty.buf[tty.tail] == b'\n'
+    }
+    let pending = |pid: u64| process_mut_if(pid).map(|p| p.sig_pending).unwrap_or(0);
+
+    let mut all = true;
+    let mut report = |name: &str, ok: bool| {
+        serial.writestrs(&["TTY TEST: ", name, if ok { " Ctrl-C PASS\n" } else { " Ctrl-C FAIL\n" }]);
+        all &= ok;
+    };
+
+    // 1. Nobody is reading: discard the partial line, publish a newline.
+    prime(tty, 0);
+    tty.handle_ctrlc();
+    report("no-reader", tty.line_len == 0 && tty.waiting_pid == 0 && only_newline_queued(tty));
+
+    // 2. The recorded owner no longer exists: no SIGINT anywhere, owner
+    //    cleared, newline published.
+    prime(tty, 0xdead_beef);
+    tty.handle_ctrlc();
+    report(
+        "missing-owner",
+        tty.waiting_pid == 0 && only_newline_queued(tty) && pending(live_pid) == saved_pending,
+    );
+
+    // 3. The owner exists but is not blocked in read(): it must not get
+    //    SIGINT, and its state must not change.
+    if let Some(proc) = process_mut_if(live_pid) {
+        proc.state = ProcessState::Ready;
+    }
+    prime(tty, live_pid);
+    tty.handle_ctrlc();
+    let state_kept = process_mut_if(live_pid).map(|p| p.state == ProcessState::Ready).unwrap_or(false);
+    report(
+        "nonblocked-owner",
+        tty.waiting_pid == 0
+            && only_newline_queued(tty)
+            && pending(live_pid) & sigint == saved_pending & sigint
+            && state_kept,
+    );
+
+    // 4. The owner is blocked in read(): it gets SIGINT, becomes runnable,
+    //    and queued input is discarded so no stale newline survives.
+    if let Some(proc) = process_mut_if(live_pid) {
+        proc.state = ProcessState::Blocked;
+        proc.sig_pending = saved_pending & !sigint;
+    }
+    prime(tty, live_pid);
+    tty.buf[0] = b'x';
+    tty.head = 1;
+    tty.handle_ctrlc();
+    let woke = process_mut_if(live_pid).map(|p| p.state == ProcessState::Ready).unwrap_or(false);
+    report(
+        "blocked-owner",
+        pending(live_pid) & sigint != 0 && woke && tty.head == tty.tail && tty.waiting_pid == 0,
+    );
+
+    if let Some(proc) = process_mut_if(live_pid) {
+        proc.state = saved_state;
+        proc.sig_pending = saved_pending;
+    }
+    unsafe {
+        core::ptr::write_volatile(&raw mut crate::process::should_schedule, saved_schedule);
+        if flags & 0x200 != 0 {
+            core::arch::asm!("sti", options(nostack));
+        }
+    }
+    serial.writestrs(&["TTY TEST: all Ctrl-C cases ", if all { "PASS\n" } else { "FAIL\n" }]);
+    all
 }

@@ -61,14 +61,7 @@ const MAP_FAILED: u64 = u64::MAX;
 /// Syscall 0: exit(int code) — marks process as Zombie and triggers reschedule.
 fn sys_exit(code: u64, _: u64, _: u64, _: u64) -> u64 {
     let pid = current_pid();
-    let mut serial = SerialPort::new();
-    // Lifecycle evidence for harnesses: full decimal PID and status. PIDs grow
-    // monotonically, so long sessions pass 99 quickly.
-    {
-        use core::fmt::Write;
-        let _ = write!(serial, "VIBIX: PID {} exited with code {}\n", pid, code);
-    }
-
+    // mark_zombie prints the lifecycle line for every termination path.
     process::mark_zombie(pid, code);
 
     unsafe {
@@ -100,8 +93,10 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
         };
         match (*(*vnode).ops).write {
             Some(write_fn) => {
+                // Negative results are errno values (-EAGAIN after blocking,
+                // -EPIPE for a pipe without readers) and pass through.
                 let nwritten = write_fn(vnode, buf as *const u8, len as usize, &mut (*of).offset);
-                if nwritten < 0 { 0 } else { nwritten as u64 }
+                nwritten as i64 as u64
             }
             None => 0,
         }
@@ -131,8 +126,10 @@ fn sys_read(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
         };
         match (*(*vnode).ops).read {
             Some(read_fn) => {
+                // 0 is end of file; -EAGAIN means the caller was blocked and
+                // must retry (SYSCALL.md, "Blocking calls").
                 let nread = read_fn(vnode, buf as *mut u8, len as usize, &mut (*of).offset);
-                if nread < 0 { u64::MAX } else { nread as u64 }
+                nread as i64 as u64
             }
             None => u64::MAX,
         }
@@ -186,9 +183,19 @@ fn outw(port: u16, val: u16) {
 }
 
 /// Syscall 7: reboot(magic, magic2, cmd) — reboot or power off.
+///
+/// Only PID 1 may stop the machine. Other processes ask init to do it (the
+/// shell exits with status 250 or 251) and get -EPERM here.
 fn sys_reboot(magic: u64, magic2: u64, cmd: u64, _: u64) -> u64 {
     if magic != 0xfee1dead || magic2 != 0x28121969 {
         return u64::MAX;
+    }
+    let pid = current_pid();
+    if pid != 1 {
+        use core::fmt::Write;
+        let mut serial = SerialPort::new();
+        let _ = write!(serial, "VIBIX: reboot refused for PID {} (only PID 1 may reboot)\n", pid);
+        return (-(crate::vfs::EPERM as i64)) as u64;
     }
     let mut serial = SerialPort::new();
     match cmd {

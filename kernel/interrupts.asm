@@ -9,6 +9,19 @@
 ;==============================================================================
 
 bits 64
+
+%ifdef DEBUG
+;------------------------------------------------------------------------------
+; debug_trace_enabled — gate for the per-IRQ/per-syscall frame dumps below.
+; The scheduler clears it after a bounded number of traced events: at 115200
+; baud a full dump per timer tick takes longer than the tick itself, which
+; livelocked DEBUG boots before user space could make progress.
+;------------------------------------------------------------------------------
+section .data
+global debug_trace_enabled
+debug_trace_enabled: db 1
+%endif
+
 section .text
 
 ;------------------------------------------------------------------------------
@@ -181,6 +194,8 @@ irq_common:
     add rsp, 16
 
 %ifdef DEBUG
+    cmp byte [rel debug_trace_enabled], 0
+    je .irq_dbg_end
     ;--- DEBUG: dump full iretq frame via COM1 before iretq ---
     ; Frame after GPR pops + add rsp,16:
     ;   [rsp+0]=RIP [rsp+8]=CS [rsp+16]=RFLAGS [rsp+24]=userRSP [rsp+32]=SS

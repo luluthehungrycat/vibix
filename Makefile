@@ -48,29 +48,44 @@ ifeq ($(VIBIX_STAGED_INITRAMFS),1)
 $(USR_BIN) $(USR_TAR):
 	@test -s "$(USR_TAR)" || { echo "ERROR: staged initramfs is missing or empty" >&2; exit 1; }
 else
-$(USR_BIN) $(USR_TAR):
+# Always delegate: userspace/Makefile knows the real prerequisites (NASM
+# sources, the INIT flavour stamp, sibling repos) and leaves its outputs
+# untouched when nothing changed, so the kernel relinks only on real changes.
+$(USR_BIN) $(USR_TAR): FORCE
 	$(MAKE) -C userspace all INIT=$(INIT)
 endif
 
+.PHONY: FORCE
+FORCE:
+
+# The DEBUG flag changes the asm objects (-d DEBUG) and the Rust feature set,
+# but Make cannot see command-line variables. Record it in a stamp that is
+# rewritten only when it changes, so switching DEBUG=1 -> DEBUG=0 rebuilds
+# instead of relinking stale debug objects into a "release" kernel.
+DEBUG_STAMP = .debug-stamp
+
+$(DEBUG_STAMP): FORCE
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(DEBUG)" ]; then printf '%s\n' "$(DEBUG)" > $@; fi
+
 # ── Stage 1: 64-bit flat binary ─────────────────────────────────────────────
 
-kernel64_entry.o: kernel/kernel64_entry.asm
+kernel64_entry.o: kernel/kernel64_entry.asm $(DEBUG_STAMP)
 	$(NASM) -f elf64 $(NASMFLAGS) $< -o $@
 
-interrupts.o: kernel/interrupts.asm
+interrupts.o: kernel/interrupts.asm $(DEBUG_STAMP)
 	$(NASM) -f elf64 $(NASMFLAGS) $< -o $@
 
-syscall_entry.o: kernel/syscall_entry.asm
+syscall_entry.o: kernel/syscall_entry.asm $(DEBUG_STAMP)
 	$(NASM) -f elf64 $(NASMFLAGS) $< -o $@
 
-context_switch.o: kernel/context_switch.asm
+context_switch.o: kernel/context_switch.asm $(DEBUG_STAMP)
 	$(NASM) -f elf64 $(NASMFLAGS) $< -o $@
 
 # Build the Rust staticlib (produces libvibix_kernel.a) with the repository's
 # explicitly selected stable toolchain.  CI installs the same toolchain before
 # invoking this root Makefile.
 # Use `make DEBUG=1` to enable kernel debug output
-$(RUST_LIB): $(USR_BIN) $(USR_TAR) $(wildcard $(RUST_DIR)/src/*.rs) $(RUST_DIR)/Cargo.toml
+$(RUST_LIB): $(USR_BIN) $(USR_TAR) $(wildcard $(RUST_DIR)/src/*.rs $(RUST_DIR)/src/*/*.rs) $(RUST_DIR)/Cargo.toml $(DEBUG_STAMP)
 	cd $(RUST_DIR) && \
 	RUSTFLAGS="-C code-model=kernel" \
 	$(CARGO) build --target $(RUST_TARGET) --release $(RUST_FEATURES)
@@ -128,7 +143,7 @@ test_exec_argv_env_debug:
 	python3 anti_cheat.py && VIBIX_EXEC_ABI_DEBUG_TEST=1 python3 -c "from test_kernel import test_exec_argv_env_runtime; import sys; sys.exit(0 if test_exec_argv_env_runtime() else 1)"
 
 clean:
-	rm -f *.o *.elf *.bin kernel/interrupts.o kernel/syscall_entry.o kernel/context_switch.o
+	rm -f *.o *.elf *.bin $(DEBUG_STAMP) kernel/interrupts.o kernel/syscall_entry.o kernel/context_switch.o
 	$(MAKE) -C userspace clean
 	cd $(RUST_DIR) && $(CARGO) clean 2>/dev/null || true
 

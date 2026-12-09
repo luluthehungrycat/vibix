@@ -2,8 +2,10 @@
 """Finite QEMU acceptance test for the VIBIX -> VIBIT -> VISH -> GVIBU workflow.
 
 Every check reads the guest's own serial output: shell output, VIBIT's
-reaper log and the kernel's "VIBIX: PID <n> exited with code <c>" lifecycle
-line. The harness never prints a success marker into the guest stream.
+reaper log, the kernel's "VIBIX: PID <n> exited with code <c>" lifecycle line
+(printed for exit() and signal deaths alike) and its "VIBIX: reaped PID <n>,
+<k> pages free" line. The harness never prints a success marker into the guest
+stream.
 
 The run fails on any timeout, kernel panic or CPU exception, unexpected
 serial EOF, unexpected QEMU exit, or missing completion. QEMU is always
@@ -27,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROMPT = "vish$ "
 EXIT_LINE = re.compile(r"VIBIX: PID (\d+) exited with code (\d+)")
+REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free")
 FATAL = (
     "VIBIX: PANIC",
     "VIBIX: EXCEPTION",
@@ -53,6 +56,7 @@ class Guest:
         self.selector = selectors.DefaultSelector()
         self.eof = False
         self.expect_shutdown = False
+        self.reaps = []  # (pid, free pages) from the kernel's reap lines
 
     # ── process management ────────────────────────────────────────────────
     def start(self):
@@ -139,6 +143,17 @@ class Guest:
                 raise Failure(f"timeout waiting for {what}")
             self.pump(0.05)
 
+    def settle(self, quiet: float, limit: float = 5.0):
+        """Pump until no byte has arrived for `quiet` seconds."""
+        deadline = time.monotonic() + limit * self.scale
+        last_size, last_change = len(self.output), time.monotonic()
+        while time.monotonic() - last_change < quiet:
+            if time.monotonic() > deadline:
+                raise Failure("serial output did not settle")
+            self.pump(0.05)
+            if len(self.output) != last_size:
+                last_size, last_change = len(self.output), time.monotonic()
+
     def send(self, line: str):
         self.conn.sendall(line.encode() + b"\n")
 
@@ -158,15 +173,15 @@ class Guest:
         )
         lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
         exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
-        body = [l for l in lines if l and not EXIT_LINE.search(l)]
-        # The kernel tty echoes the line in canonical mode and vish's readline
-        # echoes it again (known double echo). Require one, allow two.
-        echoes = 0
-        while echoes < 2 and body and body[0] == command:
-            body.pop(0)
-            echoes += 1
-        if echoes == 0:
-            raise Failure(f"shell did not echo {command!r}; got {body[:1]!r}")
+        self.reaps.extend((int(m.group(1)), int(m.group(2))) for m in REAP_LINE.finditer(segment))
+        body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+        # The canonical-mode TTY echoes the line exactly once; vish reads
+        # cooked lines and must not echo it again.
+        if not body or body[0] != command:
+            raise Failure(f"terminal did not echo {command!r}; got {body[:1]!r}")
+        body.pop(0)
+        if body and body[0] == command:
+            raise Failure(f"{command!r} was echoed twice")
         return body, exits
 
 
@@ -176,14 +191,33 @@ def expect(condition: bool, message: str):
 
 
 def check_external(guest: Guest, command: str, lines, code: int, seen_pids: set):
+    return check_pipeline(guest, command, lines, [code], seen_pids)[0]
+
+
+def check_pipeline(guest: Guest, command: str, lines, codes, seen_pids: set):
+    """Run a command line whose stages are all external programs.
+
+    Requires exact output and one kernel exit record per stage with the
+    expected statuses. Stages run concurrently, so statuses are compared as a
+    multiset; every PID must be new.
+    """
     out, exits = guest.run(command)
     expect(out == lines, f"{command!r}: expected output {lines!r}, got {out!r}")
-    expect(len(exits) == 1, f"{command!r}: expected one child exit record, got {exits!r}")
-    pid, status = exits[0]
-    expect(status == code, f"{command!r}: expected exit code {code}, kernel reported {status}")
-    expect(pid not in seen_pids, f"{command!r}: PID {pid} was reported twice")
-    seen_pids.add(pid)
-    return pid
+    expect(len(exits) == len(codes), f"{command!r}: expected {len(codes)} exit records, got {exits!r}")
+    statuses = sorted(status for _, status in exits)
+    expect(statuses == sorted(codes), f"{command!r}: expected exit codes {sorted(codes)}, kernel reported {statuses}")
+    pids = [pid for pid, _ in exits]
+    for pid in pids:
+        expect(pid not in seen_pids, f"{command!r}: PID {pid} was reported twice")
+        seen_pids.add(pid)
+    return pids
+
+
+def check_refused(guest: Guest, command: str, lines):
+    """The shell reports an error and starts no process."""
+    out, exits = guest.run(command)
+    expect(out == lines, f"{command!r}: expected {lines!r}, got {out!r}")
+    expect(exits == [], f"{command!r}: must not start a process, got {exits!r}")
 
 
 def scenario(guest: Guest, log):
@@ -198,6 +232,9 @@ def scenario(guest: Guest, log):
     # PID 1 and the shell run concurrently, so VIBIT's own boot line may land
     # after the first prompt. Idle checking starts once both are visible.
     guest.wait_for("VIBIT reaper loop", lambda t: "VIBIT: reaper loop\n" in t, 10)
+    # The serial driver ends kernel/VIBIT lines with "\n\r"; let the trailing
+    # byte of that line arrive before the idle window starts.
+    guest.settle(0.3)
 
     step("idle: shell must stay quiet and alive for 3 s")
     before = len(guest.output)
@@ -223,16 +260,42 @@ def scenario(guest: Guest, log):
     step("unknown command is rejected and the shell keeps working")
     check_external(guest, "nosuchcmd --flag", ["nosuchcmd: command not found"], 127, seen)
     check_external(guest, "echo still alive", ["still alive"], 0, seen)
+    check_external(guest, "printenv NOT_SET_ANYWHERE", [], 1, seen)
 
-    step("unsupported syntax fails before anything runs")
-    out, exits = guest.run("echo left | echo right")
-    expect(out == ["vish: pipelines are not supported yet; nothing was run"],
-           f"pipeline rejection: {out!r}")
-    expect(exits == [], f"pipeline must not start a process: {exits!r}")
-    out, exits = guest.run("echo data > /tmp/x")
-    expect(len(out) == 1 and "redirections are not supported yet; nothing was run" in out[0],
-           f"redirect rejection: {out!r}")
-    expect(exits == [], f"redirect must not start a process: {exits!r}")
+    step("pipelines between external programs")
+    check_pipeline(guest, "echo hello world | wc", ["      1       2      12"], [0, 0], seen)
+    check_pipeline(guest, "echo one two three | cat | wc -w", ["      3"], [0, 0, 0], seen)
+    # 10000 bytes through two 4 KiB pipes: writers block on full pipes and
+    # readers block on empty ones before the final count arrives.
+    check_pipeline(guest, "yes | head -n 5000 | wc", ["   5000    5000   10000"], [0, 0, 141], seen)
+    # head exits after three lines; the blocked writer is woken, gets EPIPE
+    # and dies from SIGPIPE (status 141) instead of running forever.
+    check_pipeline(guest, "yes | head -n 3", ["y", "y", "y"], [0, 141], seen)
+    false_pids = check_pipeline(guest, "echo ignored | false", [], [0, 1], seen)
+    expect(len(false_pids) == 2, "both stages of a pipeline are separate processes")
+
+    step("redirections to devices and from read-only files")
+    check_external(guest, "echo hidden > /dev/null", [], 0, seen)
+    check_external(guest, "echo appended >> /dev/null", [], 0, seen)
+    check_external(guest, "cat < /etc/motd",
+                   ["Welcome to VIBIX.", "This file is read-only initramfs data."], 0, seen)
+    check_external(guest, "wc -l < /etc/motd", ["      2"], 0, seen)
+    check_pipeline(guest, "cat /etc/motd | head -n 1", ["Welcome to VIBIX."], [0, 0], seen)
+    # Child error messages go to stderr: 2> discards them, 2>&1 sends them
+    # down the pipe where wc counts them.
+    check_external(guest, "nosuchcmd 2> /dev/null", [], 127, seen)
+    check_pipeline(guest, "nosuchcmd 2>&1 | wc -l", ["      1"], [127, 0], seen)
+    out, exits = guest.run("help > /dev/null")
+    expect(out == [] and exits == [], f"builtin output must follow its redirect: {out!r} {exits!r}")
+    check_external(guest, "echo builtin output restored", ["builtin output restored"], 0, seen)
+
+    step("redirection and syntax errors are reported before anything runs")
+    check_refused(guest, "echo data > /tmp/x", ["vish: /tmp/x: Read-only file system"])
+    check_refused(guest, "cat < /etc/nope", ["vish: /etc/nope: No such file or directory"])
+    check_refused(guest, "echo data > /bin/echo", ["vish: /bin/echo: Read-only file system"])
+    check_refused(guest, "echo a |", ["parse error: syntax error: missing command after `|`"])
+    check_refused(guest, "export A=1 | cat",
+                  ["vish: export: shell builtins cannot be part of a pipeline yet; nothing was run"])
 
     step(f"{CYCLES} launch/wait cycles")
     for i in range(CYCLES):
@@ -245,6 +308,15 @@ def scenario(guest: Guest, log):
             check_external(guest, f"echo cycle {i}", [f"cycle {i}"], 0, seen)
     expect(max(seen) > 99, f"expected PIDs above 99 after the cycles, max was {max(seen)}")
     log(f"          external processes observed: {len(seen)}, highest PID {max(seen)}")
+    # Every cycle forks the shell, execs a program (replacing the forked
+    # image) and reaps it. Once warm, the free-page count after each reap must
+    # not drift: a leaked exec image would cost dozens of pages per cycle.
+    cycle_free = [free for _, free in guest.reaps[-CYCLES:]]
+    warm = cycle_free[10:]
+    log(f"          free pages after reaps: first {cycle_free[0]}, min {min(warm)}, "
+        f"max {max(warm)}, last {warm[-1]}")
+    expect(max(warm) - min(warm) <= 2,
+           f"free pages drift across identical cycles (leak?): {min(warm)}..{max(warm)}")
 
     step("shell exit and VIBIT respawn")
     start = len(guest.text)
@@ -260,6 +332,19 @@ def scenario(guest: Guest, log):
     check_external(guest, "printenv PATH", ["/bin"], 0, seen)
     check_external(guest, "echo after respawn", ["after respawn"], 0, seen)
 
+    step("Ctrl-D at the prompt: end of file, shell exits 0, VIBIT respawns")
+    start = len(guest.text)
+    guest.conn.sendall(b"\x04")
+    reaped = guest.wait_for(
+        "VIBIT reaping the shell after end of file",
+        lambda t: re.search(r"VIBIT: reaped child (\d+) status (\d+)", t[start:]), 10)
+    expect(reaped.group(2) == "0", f"shell status after Ctrl-D should be 0, got {reaped.group(2)}")
+    expect(int(reaped.group(1)) != shell_pid, "Ctrl-D reaped the already-exited shell PID")
+    shell_pid = int(reaped.group(1))
+    after_reap = start + reaped.end()
+    guest.wait_for("prompt after Ctrl-D respawn", lambda t: PROMPT in t[after_reap:], 15)
+    check_external(guest, "echo after eof", ["after eof"], 0, seen)
+
     step("Ctrl-C at the prompt: SIGINT, VIBIT respawn, no stale input")
     start = len(guest.text)
     guest.conn.sendall(b"\x03")
@@ -272,8 +357,8 @@ def scenario(guest: Guest, log):
     after_reap = start + reaped.end()
     guest.wait_for("prompt after Ctrl-C respawn", lambda t: PROMPT in t[after_reap:], 15)
     # A newline left over from Ctrl-C would reach the new shell as an empty
-    # line (Rust vish re-prompts, NASM vish treats it as EOF and exits). Stay
-    # idle and require the new shell to print nothing after its first prompt.
+    # line and make it print a second prompt. Stay idle and require the new
+    # shell to print nothing after its first prompt.
     end = time.monotonic() + 1.5
     while time.monotonic() < end:
         guest.pump(0.1)

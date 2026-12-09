@@ -53,6 +53,9 @@ pub struct Process {
     pub parent_pid: u64,
     pub exit_code: u64,
     pub wait_for_pid: u64,
+    /// Kernel object this process sleeps on while Blocked in a pipe read or
+    /// write (0 = none). See `block_current_on` / `wake_channel`.
+    pub wait_channel: u64,
     pub brk: u64,
     pub errno: i64,
     pub sig_pending: u64, // bitmask: bit N = signal N pending
@@ -400,11 +403,25 @@ pub fn process_mut_if(pid: u64) -> Option<&'static mut Process> {
 /// Mark a process as a zombie and wake its parent when that parent is blocked
 /// in waitpid for this child. The saved syscall frame resumes with a zero
 /// result so waitpid can retry and reap the child exactly once.
+///
+/// The process's descriptors are closed here, not when the parent reaps it.
+/// A pipe reader must see end-of-file as soon as the last writer exits, even
+/// while the shell is still waiting for another stage of the pipeline.
 pub fn mark_zombie(pid: u64, exit_code: u64) {
+    // Lifecycle evidence for harnesses, printed for exit() and for signal
+    // deaths alike (status 128 + signal, e.g. 130 for SIGINT, 141 for
+    // SIGPIPE). Full decimal PID: PIDs grow monotonically past 99.
+    {
+        use core::fmt::Write;
+        let mut serial = crate::serial::SerialPort::new();
+        let _ = write!(serial, "VIBIX: PID {} exited with code {}\n", pid, exit_code);
+    }
     let parent_pid = {
         let proc = process_mut(pid);
         proc.state = ProcessState::Zombie;
         proc.exit_code = exit_code;
+        proc.wait_channel = 0;
+        cleanup_fds(proc);
         proc.parent_pid
     };
 
@@ -423,6 +440,95 @@ pub fn mark_zombie(pid: u64, exit_code: u64) {
         parent.state = ProcessState::Ready;
         parent.wait_for_pid = 0;
     }
+}
+
+/// DEBUG builds dump scheduler frames in full for this many scheduler events,
+/// then mute those dumps (and the asm IRQ/SYSCALL frame dumps). A full dump
+/// per timer tick takes longer than the tick at 115200 baud, which starved
+/// user space and made DEBUG shell tests time out. `scheduler_evidence`
+/// events are not affected.
+#[cfg(feature = "debug")]
+const DEBUG_TRACE_EVENTS: u32 = 64;
+#[cfg(feature = "debug")]
+static mut DEBUG_TRACE_COUNT: u32 = 0;
+#[cfg(feature = "debug")]
+extern "C" {
+    static mut debug_trace_enabled: u8;
+}
+
+/// Count one traced scheduler event. Returns whether it should be traced;
+/// the first event past the budget prints a notice and mutes tracing.
+fn debug_trace_event() -> bool {
+    #[cfg(feature = "debug")]
+    unsafe {
+        let count = core::ptr::read_volatile(&raw const DEBUG_TRACE_COUNT);
+        if count > DEBUG_TRACE_EVENTS {
+            return false;
+        }
+        core::ptr::write_volatile(&raw mut DEBUG_TRACE_COUNT, count + 1);
+        if count == DEBUG_TRACE_EVENTS {
+            core::ptr::write_volatile(&raw mut debug_trace_enabled, 0);
+            let mut serial = crate::serial::SerialPort::new();
+            serial.writestrs(&["DBG trace: frame dumps muted after 64 scheduler events\n"]);
+            return false;
+        }
+        true
+    }
+    #[cfg(not(feature = "debug"))]
+    false
+}
+
+/// Whether per-event DEBUG frame dumps are still enabled.
+fn debug_trace_active() -> bool {
+    #[cfg(feature = "debug")]
+    unsafe {
+        core::ptr::read_volatile(&raw const DEBUG_TRACE_COUNT) <= DEBUG_TRACE_EVENTS
+    }
+    #[cfg(not(feature = "debug"))]
+    false
+}
+
+/// Block the current process until `wake_channel(channel)` runs.
+///
+/// The caller returns `-EAGAIN` from its syscall. The process resumes with
+/// that value after the wakeup and retries the call, which then sees the new
+/// state (data, space, or a closed peer). `channel` is any non-zero kernel
+/// address that identifies the object, for example a pipe buffer.
+pub fn block_current_on(channel: u64) {
+    let pid = current_pid();
+    if pid == 0 || channel == 0 {
+        return;
+    }
+    let proc = process_mut(pid);
+    proc.wait_channel = channel;
+    proc.state = ProcessState::Blocked;
+    unsafe {
+        core::ptr::write_volatile(&raw mut should_schedule, 1);
+    }
+}
+
+/// Make every process blocked on `channel` runnable. Returns how many woke.
+pub fn wake_channel(channel: u64) -> usize {
+    if channel == 0 {
+        return 0;
+    }
+    let mut woken = 0;
+    unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_TABLE);
+        for proc in table.slots.iter_mut().flatten() {
+            if proc.wait_channel == channel {
+                proc.wait_channel = 0;
+                if proc.state == ProcessState::Blocked {
+                    proc.state = ProcessState::Ready;
+                    woken += 1;
+                }
+            }
+        }
+        if woken != 0 {
+            core::ptr::write_volatile(&raw mut should_schedule, 1);
+        }
+    }
+    woken
 }
 
 pub fn set_syscall_kstack(rsp: u64) {
@@ -904,6 +1010,7 @@ pub fn spawn_init(pmm: &mut PmmAllocator) -> u64 {
         parent_pid: 0,
         exit_code: 0,
         wait_for_pid: 0,
+        wait_channel: 0,
         brk: BRK_START,
         errno: 0,
         sig_pending: 0,
@@ -1010,6 +1117,7 @@ pub fn spawn_init(pmm: &mut PmmAllocator) -> u64 {
         parent_pid: 0,
         exit_code: 0,
         wait_for_pid: 0,
+        wait_channel: 0,
         brk: 0,
         errno: 0,
         sig_pending: 0,
@@ -1102,7 +1210,7 @@ pub extern "C" fn scheduler_tick(current_rsp: u64) -> u64 {
             current_rsp,
             crate::paging::read_cr3(),
         );
-        if cfg!(feature = "debug") {
+        if cfg!(feature = "debug") && debug_trace_event() {
             use core::fmt::Write;
             let mut serial = crate::serial::SerialPort::new();
             serial.init();
@@ -1137,7 +1245,7 @@ pub extern "C" fn scheduler_tick(current_rsp: u64) -> u64 {
             crate::paging::write_cr3(process(next_pid).pml4_phys);
         }
 
-        if cfg!(feature = "debug") {
+        if cfg!(feature = "debug") && debug_trace_active() {
             use core::fmt::Write;
             let next = process(next_pid);
             let mut serial = crate::serial::SerialPort::new();
@@ -1173,7 +1281,7 @@ pub extern "C" fn scheduler_tick(current_rsp: u64) -> u64 {
         );
 
         // DEBUG: inspect the frame before returning it
-        if cfg!(feature = "debug") {
+        if cfg!(feature = "debug") && debug_trace_active() {
             use core::fmt::Write;
             let mut serial = crate::serial::SerialPort::new();
             serial.init();
@@ -1215,7 +1323,7 @@ pub extern "C" fn scheduler_switch_exit(current_rsp: u64) -> u64 {
         }
     }
 
-    if cfg!(feature = "debug") {
+    if cfg!(feature = "debug") && debug_trace_active() {
         use core::fmt::Write;
         let mut serial = crate::serial::SerialPort::new();
         serial.init();
@@ -1242,7 +1350,7 @@ pub extern "C" fn scheduler_switch_exit(current_rsp: u64) -> u64 {
             current_rsp,
             crate::paging::read_cr3(),
         );
-        if cfg!(feature = "debug") {
+        if cfg!(feature = "debug") && debug_trace_event() {
             use core::fmt::Write;
             let mut serial = crate::serial::SerialPort::new();
             serial.init();
@@ -1277,7 +1385,7 @@ pub extern "C" fn scheduler_switch_exit(current_rsp: u64) -> u64 {
             crate::paging::write_cr3(process(next_pid).pml4_phys);
         }
 
-        if cfg!(feature = "debug") {
+        if cfg!(feature = "debug") && debug_trace_active() {
             use core::fmt::Write;
             let next = process(next_pid);
             let mut serial = crate::serial::SerialPort::new();
@@ -1331,7 +1439,8 @@ pub fn sys_fork() -> i64 {
         pmm.alloc_pages(3)
     };
     if child_kstack.is_null() {
-        return -1; // ENOMEM
+        fork_failed(parent_pid, "no contiguous kernel stack");
+        return -12; // ENOMEM
     }
 
     let child_base = child_kstack as u64;
@@ -1348,7 +1457,8 @@ pub fn sys_fork() -> i64 {
     let child_root = match child_root {
         Some(root) => root,
         None => {
-            crate::pmm::global_pmm().free(child_kstack);
+            free_kernel_stack(child_kstack);
+            fork_failed(parent_pid, "out of page-table memory");
             return -12; // ENOMEM
         }
     };
@@ -1381,6 +1491,7 @@ pub fn sys_fork() -> i64 {
                     parent_pid: parent_pid,
                     exit_code: 0,
                     wait_for_pid: 0,
+                    wait_channel: 0,
                     brk: parent.brk,
                     errno: 0,
                     sig_pending: 0,
@@ -1416,10 +1527,26 @@ pub fn sys_fork() -> i64 {
         }
         None => {
             crate::paging::destroy_uncommitted_pml4(child_root, crate::pmm::global_pmm());
-            crate::pmm::global_pmm().free(child_kstack);
-            -1 // EAGAIN — no free slot
+            free_kernel_stack(child_kstack);
+            fork_failed(parent_pid, "process table full");
+            -11 // EAGAIN — no free slot
         }
     }
+}
+
+/// Return all pages of a kernel stack from `alloc_pages(3)`.
+fn free_kernel_stack(base: *mut u8) {
+    let pmm = crate::pmm::global_pmm();
+    for page in 0..(KERNEL_STACK_SIZE / crate::pmm::PMM_PAGE_SIZE) {
+        pmm.free((base as usize + page * crate::pmm::PMM_PAGE_SIZE) as *mut u8);
+    }
+}
+
+/// Explain a failed fork on the serial console; user space only sees errno.
+fn fork_failed(pid: u64, reason: &str) {
+    use core::fmt::Write;
+    let mut serial = crate::serial::SerialPort::new();
+    let _ = write!(serial, "VIBIX: fork by PID {} failed: {}\n", pid, reason);
 }
 
 /// Exec — reload user program context from a VFS-resolved path.
@@ -1584,14 +1711,23 @@ pub fn sys_exec(path: u64, argv: u64, envp: u64) -> i64 {
     // 5. Publish the fully built image only after all mappings succeeded.
     let proc = process_mut(pid);
     let saved_if: u64;
+    let old_root = proc.pml4_phys;
     unsafe {
         core::arch::asm!("pushfq; pop {}; cli", out(reg) saved_if, options(nostack));
         let root_phys = root.phys;
-        // The old root is intentionally retained: successful replacement
-        // reclamation requires a future root/leaf ownership reference-counting
-        // change while forked descendants may still exist.
         proc.pml4_phys = root_phys;
         crate::paging::write_cr3(root_phys);
+        // The replaced image is unreachable now. Every user root owns its
+        // user leaves exclusively: image roots map freshly allocated frames
+        // and fork clones every user page eagerly (paging::Pml4Handle), so
+        // no other process can still reference these frames. Reaping uses
+        // the same teardown for exited processes.
+        if old_root != 0 && old_root != root_phys {
+            crate::paging::destroy_uncommitted_pml4(
+                crate::paging::Pml4Handle { phys: old_root, owns_user_leaves: true },
+                pmm,
+            );
+        }
         proc.entry = entry;
         proc.user_rsp = user_rsp;
         core::ptr::write_volatile(&raw mut syscall_state.rip, entry);
@@ -1742,6 +1878,18 @@ pub fn sys_waitpid(requested_pid: i64, wstatus: u64, flags: u64) -> i64 {
                 pmm.free(
                     (reaped.kernel_stack_base as usize
                         + page * crate::pmm::PMM_PAGE_SIZE) as *mut u8,
+                );
+            }
+            // Leak evidence for harnesses: after identical fork/exec/exit
+            // cycles the free-page count must return to the same value.
+            {
+                use core::fmt::Write;
+                let mut serial = crate::serial::SerialPort::new();
+                let _ = write!(
+                    serial,
+                    "VIBIX: reaped PID {}, {} pages free\n",
+                    pid,
+                    pmm.available_pages()
                 );
             }
             pid as i64

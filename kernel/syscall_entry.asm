@@ -20,6 +20,7 @@ extern syscall_handler
 extern scheduler_switch_exit
 %ifdef DEBUG
 extern serial_puts, serial_print_hex8, serial_print_hex64
+extern debug_trace_enabled
 %endif
 
 ;------------------------------------------------------------------------------
@@ -205,6 +206,8 @@ syscall_entry:
     pop r15
 
 %ifdef DEBUG
+    cmp byte [rel debug_trace_enabled], 0
+    je .sys_dbg_end
     ;--- DEBUG: dump full iretq frame via COM1 before iretq ---
      ; This path still has int_no + err_code below the restored GPRs.
     ; Four debug pushes therefore place RIP at +48. irq_common skips those

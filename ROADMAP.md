@@ -22,8 +22,10 @@ A Unixoid kernel for x86-64, written in Rust + NASM assembly.
 - Vnodes with function-pointer dispatch
 - initramfs (embedded tar archive)
 - devfs (null, zero, ttyS0)
-- Pipes (heap-allocated, refcounted shared buffer)
-- TTY with ring buffer (COM1 serial)
+- Pipes (heap-allocated, refcounted shared buffer): blocking read/write (`-EAGAIN` retry
+  contract), end of file when the last writer closes, `EPIPE` + SIGPIPE when the last reader closes
+- TTY with ring buffer (COM1 serial): canonical line discipline, single echo, Ctrl-C SIGINT,
+  Ctrl-D end of file
 
 ### System Calls (32+)
 fork, exec, exit, waitpid, open, close, read, write, dup, dup2,
@@ -74,13 +76,36 @@ alarm, syslog, times, uname, uptime
 - `reboot` reports `did not take effect` instead of falling through silently; Ctrl-C no longer
   leaves a stale newline for the next tty reader.
 
+### Milestone 1: pipelines and redirection (2026-12-07)
+- VISH runs `a | b | c` with one pipe per neighbour and `<`, `>`, `>>`, `2>`, `2>>`, `2>&1`, `>&2`,
+  applied left to right after the pipe plumbing; the pipeline status is the last stage's. Shell
+  builtins accept redirections (saved and restored with `dup`/`dup2`); builtins inside multi-stage
+  pipelines and other `N>&M` forms are refused with nothing run. Empty pipeline stages are syntax
+  errors.
+- GVIBU ships VIBIX `cat`, `wc`, `head` (and `yes`, which now stops on write errors).
+- Kernel: blocking pipes; descriptors close at exit (not at reap) so readers see end of file while
+  the shell still waits; exec frees the replaced address space (free pages stay identical over 100
+  fork/exec/exit cycles); first-fit contiguous page allocation (fork no longer fails on
+  fragmented memory); `open` reports `EROFS`/`EISDIR`; `reboot` is PID 1 only.
+- Redirection targets today: devices (`/dev/null`, ...) for output and read-only initramfs files for
+  input. Creating files fails clearly with `Read-only file system` until milestone 2.
+- Acceptance (KVM and TCG): `echo hello world | wc`, a three-stage pipe, `yes | head -n 5000 | wc`
+  (10 000 bytes through 4 KiB pipes), `yes | head -n 3` (writer dies with SIGPIPE, 141),
+  `cat < /etc/motd`, `wc -l < /etc/motd`, `nosuchcmd 2>&1 | wc -l`, `> /dev/null`, builtin
+  redirection, clear errors for `> /tmp/x` and missing input files, Ctrl-D end of file and respawn,
+  and the free-page leak check.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
 - VIBIT/vish integration — external VIBIT init launches the NASM vish shell; bounded shell handoff and continuation checks pass
-- `python3 integration/acceptance.py --accel kvm|tcg` — full VIBIT → Rust VISH → GVIBU workflow (see above)
+- `python3 integration/acceptance.py --accel kvm|tcg` — full VIBIT → Rust VISH → GVIBU workflow,
+  pipelines and redirection (see above)
 - `make test_tty_sigint` — deterministic no-reader, stale-reader, non-blocked-owner, and
-  blocked-owner Ctrl-C cases pass without panic or exception
+  blocked-owner Ctrl-C cases pass without panic or exception (the DEBUG boot fixture
+  `vfs::tty::self_test_ctrlc` exists since 2026-12-07; earlier claims had no fixture)
+- `make test_vibit_rust_shell` — DEBUG Rust VISH help/exit/respawn/Ctrl-C sequence (passes since
+  DEBUG frame dumps are capped at 64 scheduler events)
 - `make test_vibit_rust` — readiness-aware KVM/TCG retries, Rust ELF `OK`, no exception,
   shared-page provenance, and three bounded PID/CR3/RIP-correlated scheduler round trips
   (final evidence: PID 3, CR3 `0x297000`, RIP range `0x2000000–0x2000019`, 10 events).
@@ -94,17 +119,19 @@ alarm, syslog, times, uname, uptime
 
 ## 🧭 Userspace milestones (in order)
 
-1. **Pipelines and redirection** — VISH `a | b`, `>`, `<` on top of the existing `pipe`/`dup2`
-   syscalls; extend the acceptance test (today these are rejected with "nothing was run").
-2. **Writable in-memory files** — a tmpfs-style writable VFS layer so redirection has a target.
+1. ~~**Pipelines and redirection**~~ — done 2026-12-07 (see "Milestone 1" above).
+2. **Writable in-memory files** — a tmpfs-style writable VFS layer (`/tmp`) so `>` can create
+   files; then `O_CREAT`/`O_TRUNC`/`O_APPEND` get real semantics.
 3. **Minimal editor** — line or screen editor using raw tty mode.
 4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
-5. **Terminal MVP** — single-echo line discipline, job control basics, `PATH` utilities.
+5. **Terminal MVP** — raw-mode line editing with history in VISH (TCSETS is a no-op today, so VISH
+   reads cooked lines), job control basics, `PATH` utilities.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
-Known gaps carried into milestone 1: the tty and VISH both echo input (double echo), `reboot` is
-not restricted to PID 1, GVIBU `printenv MISSING` prints an empty line with status 0, and the
-legacy `INIT=vibit` Makefile path still points at `../gvibu-ai-lab`.
+Known gaps after milestone 1: shell builtins cannot run inside multi-stage pipelines; no `<<`
+here-documents; only `2>&1` and `>&2` descriptor duplications; a pipeline cannot be interrupted
+with Ctrl-C unless a stage reads the tty (SIGINT goes to the blocked tty reader only); the std
+GVIBU `printenv` still prints an empty line for an unset variable (the VIBIX one is fixed).
 
 ---
 

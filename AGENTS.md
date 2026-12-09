@@ -117,24 +117,28 @@ unpredictable crashes.
 
 **Relevant files**: `kernel_rust/src/process.rs` (`load_flat_binary`)
 
-### Blocking TTY Read Protocol
-The TTY read is non-blocking — it returns 0 immediately when the ring buffer
-is empty. For interactive shells, this causes busy-looping. Use the
-`waiting_pid` pattern in `vfs/tty.rs`:
-- `tty.read()`: if buffer empty, set `self.waiting_pid = current_pid()`,
-  set process state to `Blocked`, set `should_schedule = 1`, return 0.
-- `tty.push_byte()` or `process_input()`: after adding data, if
-  `self.waiting_pid != 0`, find that process and set state to `Ready`,
-  set `should_schedule = 1`.
+### Blocking Read/Write Protocol (tty and pipes)
+A call that has to wait blocks the process and **returns `-EAGAIN`**; the
+process resumes with that value after the wakeup and retries. `read` returns 0
+only at end of file (Ctrl-D on the tty, pipe without writers). See SYSCALL.md
+"Blocking calls".
+- TTY: `tty.read()` records `waiting_pid`, sets `Blocked`, `should_schedule = 1`,
+  returns `-EAGAIN`; `push_byte()` / Ctrl-D wake that PID.
+- Pipes: `process::block_current_on(channel)` / `process::wake_channel(channel)`
+  with the pipe buffer address as the channel; every transfer and close wakes
+  all sleepers.
+- Descriptors are closed in `mark_zombie` (exit or signal death), not at reap,
+  so pipe readers see end of file while the parent still waits.
 
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:
 - `sbin/init` = VIBIT init system (from `../vibit/vibit.bin`)
 - `bin/vish` = NASM flat binary shell (from `../vish/vish.bin`)
 - `bin/vish_rust` = Rust ELF shell (from `../vish/target/.../vibix`, experimental)
-- `bin/{echo,cat,clear,false,printenv,true,yes}` = GVIBU coreutils
-  (from `../gvibu-ai-lab/kernel/user_*.asm`)
-- `bin/gvibu` = GVIBU multicall ELF (from `../gvibu-ai-lab/vibix-lib/`)
+- The end-to-end image with the Rust shell and GVIBU commands
+  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes` from
+  `../gvibu/vibix-lib/`) is built by `integration/build.py` from
+  `integration/manifest.json`, not by `INIT=vibit`.
 
 VIBIT spawns vish via `fork()` + `exec("/bin/vish")`. The vish binary is a
 flat NASM binary at USER_CODE_ADDR (0x2000000). The Rust ELF is at `/bin/vish_rust`.
@@ -150,7 +154,7 @@ make INIT=vibit test # Same but automated (times out — shell waits for input)
 Source code for userspace programs lives in their own repos:
 - `../vibit` — PID 1 init system (NASM)
 - `../vish` — Cross-platform shell (Rust + NASM flat binary)
-- `../gvibu-ai-lab` — Coreutils (Rust + NASM)
+- `../gvibu` — Coreutils (Rust + NASM)
 
 **Rules:**
 1. **All source code changes** to VIBIT, vish, or GVIBU must be made in their
