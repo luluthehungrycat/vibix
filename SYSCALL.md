@@ -799,7 +799,8 @@ blocks), and reported in
 `VIBIX: /data: check repaired <m> block marks, <e> stale entries and <d> second names; <o> orphan inodes, <l> leaked blocks kept`.
 When the disk is full, a write stores what fits and returns that count; the
 next write returns `-ENOSPC`. Every write call ends with a drive cache flush,
-so small writes are slow (about 0.1 s per call under KVM in the acceptance VM).
+so writes are slow under KVM (about 0.1 s per 4 KiB call in the acceptance VM;
+the same calls are over ten times faster under TCG).
 
 **Arguments:**
 - `rdi` = `path`: Path string; a relative path is resolved against the

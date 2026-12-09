@@ -114,8 +114,9 @@ python3 integration/acceptance.py --accel kvm  # or tcg
   with `cat` until `No space left on device`. The partial file keeps exactly the
   237568 bytes that fit, `echo` into a new file reports the error with status 1,
   removing the file frees every block, and a reboot's mount line and the host
-  check confirm it (`-run8.log`, `-run9.log`). Write-through costs one drive
-  flush per write call: about 0.1 s per 4 KiB under KVM, so the image is small.
+  check confirm it (`-run8.log`, `-run9.log`). Under KVM a 4 KiB write call
+  costs about 0.1 s (the same fill takes 4.4 s under KVM and 0.3 s under TCG,
+  so it is the KVM exit path for PIO and flush, not the guest), hence the small image.
 - `vbfs.py mkfs|ls|tree|cat|df IMAGE` is also the tool for looking at a disk
   by hand; `make run DISK=path/to/image` boots the kernel with one attached.
 

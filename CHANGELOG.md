@@ -10,8 +10,9 @@
   that fit, `echo` into a new file fails with status 1, `mkdir` (no block) still works,
   removal frees everything, and a second boot's mount line and the host check agree.
   `vbfs.py mkfs` accepts fractional sizes. KVM: `PASS: 329 external commands`.
-- Measured: write-through with one flush per write call costs about 0.1 s per 4 KiB write
-  under KVM (1 MiB took 24.9 s), recorded as a known performance limit.
+- Measured: a 4 KiB write call costs about 0.1 s under KVM (1 MiB took 24.9 s); the 64-block
+  fill takes 4.4 s under KVM and 0.3 s under TCG, so the cost is KVM's handling of PIO and
+  the flush, not the guest. Recorded as a known performance limit, not yet investigated.
 - Probes keep live values on the stack: every register but rcx/r11 is clobbered by a
   syscall. The first `holdopen` kept its descriptor in r13 and failed after a pipe write
   blocked; `fault.asm` kept its exit status in r12 across a write (latent, now fixed).
