@@ -36,10 +36,32 @@ python3 integration/acceptance.py --accel kvm
   cursor edits, unsaved-quit warning, read-only save error, status line on
   the 25th row reported by `ioctl`), user faults (`/bin/fault`, built from
   `integration/fault.asm`, raises #PF/#GP/#UD/#DE in ring 3: only that
-  process dies, with the right signal status and kill line), a kernel heap that must not drift across cycles, a single terminal echo per line, Ctrl-D and
+  process dies, with the right signal status and kill line), persistent
+  files on `/data` (see below), a kernel heap that must not drift across cycles, a single terminal echo per line, Ctrl-D and
   Ctrl-C respawn, and a leak check: free pages after each of the 100
   fork/exec/exit cycles must not drift. The run ends with `poweroff` through
   VIBIT and QEMU exiting by itself. The serial log and step timings go to
   `out/serial-<accel>.log`.
+- Persistence: every run formats a fresh 16 MiB VBFS image,
+  `out/disk-<accel>.img`, with `vbfs.py mkfs` and attaches it as the primary
+  IDE disk to three boots in a row. Boot 1 is the full run above plus a
+  `/data` step (files, a directory, a 60000-byte file that needs the indirect
+  block, error cases, no kernel page or heap use). Boot 2 must find all of it
+  after the power-off, then rewrites and removes files; boot 3 must find the
+  rewrite and the kernel's mount line must report every removed block and
+  inode free again. After boots 1 and 2 the host reads the image with
+  `vbfs.py` and must see the same tree and free counts (a check that kernel
+  and host tool agree on the format; the pass/fail evidence is the guest's),
+  and `vbfs.py check` must find the image fully clean after every boot.
+- Damaged disks: three copies of boot 1's disk are damaged on purpose and
+  booted (`out/disk-<accel>-{shared,unmarked,stale}.img`). A block shared by
+  two files must make the kernel refuse the mount (`/data` read-only); a used
+  block marked free must be re-marked (a new file must not take it); an entry
+  naming a freed inode must be removed. The kernel's check line must report
+  exactly that repair, and the repaired images must check clean on the host.
+  Serial logs: `out/serial-<accel>.log` for boot 1, then `-run2.log` ...
+  `-run6.log` for the three damaged-disk boots and boots 2 and 3, in that order.
+- `vbfs.py mkfs|ls|tree|cat|df IMAGE` is also the tool for looking at a disk
+  by hand; `make run DISK=path/to/image` boots the kernel with one attached.
 
 `out/` is ignored by git.

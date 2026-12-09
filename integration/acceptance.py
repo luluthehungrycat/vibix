@@ -21,10 +21,13 @@ import os
 import re
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import vbfs  # integration/vbfs.py: formats the /data disk image, reads it back
 
 HERE = Path(__file__).resolve().parent
 PROMPT = "vish$ "
@@ -59,6 +62,9 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Full-screen output also uses private modes such as ESC [ ? 25 l.
 SCREEN_CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CYCLES = 100  # more launches than MAX_PROCS (64); also drives PIDs past 99
+# Boot line of the VBFS mount at /data: blocks, free blocks, free inodes.
+MOUNT_LINE = re.compile(r"VIBIX: /data: VBFS on ata0, (\d+) blocks of 4096 bytes, (\d+) free, (\d+) inodes free")
+DISK_MIB = 16
 
 
 class Failure(Exception):
@@ -66,8 +72,9 @@ class Failure(Exception):
 
 
 class Guest:
-    def __init__(self, qemu: str, accel: str, kernel: Path, scale: float):
+    def __init__(self, qemu: str, accel: str, kernel: Path, scale: float, disk: Path = None):
         self.qemu, self.accel, self.kernel, self.scale = qemu, accel, kernel, scale
+        self.disk = disk  # raw VBFS image attached as the primary IDE master
         self.output = bytearray()
         self.proc = None
         self.conn = None
@@ -88,6 +95,8 @@ class Guest:
             "-display", "none", "-m", "512M", "-no-reboot",
             # No -no-shutdown: an ACPI power-off must make QEMU exit by itself.
         ]
+        if self.disk is not None:
+            command += ["-drive", f"file={self.disk},format=raw,if=ide,index=0,media=disk"]
         self.command = command
         self.proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 10
@@ -275,13 +284,7 @@ def check_refused(guest: Guest, command: str, lines):
     expect(exits == [], f"{command!r}: must not start a process, got {exits!r}")
 
 
-def scenario(guest: Guest, log):
-    def step(name):
-        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
-
-    t0 = time.monotonic()
-    seen = set()
-    step("boot: waiting for VIBIT banner and first prompt")
+def boot(guest: Guest):
     guest.wait_for("VIBIT banner", lambda t: "VIBIT v0.3.0: PID 1 init" in t, 30)
     guest.wait_for("first prompt", lambda t: PROMPT in t, 30)
     # PID 1 and the shell run concurrently, so VIBIT's own boot line may land
@@ -290,6 +293,46 @@ def scenario(guest: Guest, log):
     # The serial driver ends kernel/VIBIT lines with "\n\r"; let the trailing
     # byte of that line arrive before the idle window starts.
     guest.settle(0.3)
+
+
+def expect_mount(guest: Guest, free_blocks: int, free_inodes: int):
+    """The kernel's /data mount line must report these free counts."""
+    m = MOUNT_LINE.search(guest.text)
+    expect(m is not None, "no '/data: VBFS on ata0' mount line in the boot output")
+    counts = tuple(int(g) for g in m.groups())
+    expect(counts == (DISK_MIB * 256, free_blocks, free_inodes),
+           f"/data mount line: expected {DISK_MIB * 256} blocks, {free_blocks} free, "
+           f"{free_inodes} inodes free; got {m.group(0)!r}")
+
+
+def poweroff(guest: Guest, log, seen: set):
+    guest.expect_shutdown = True
+    start = len(guest.text)
+    guest.send("poweroff")
+    guest.wait_for("shell poweroff request",
+                   lambda t: "vish: asking init to poweroff" in t[start:], 10)
+    guest.wait_for(
+        "VIBIT reaping the shell with status 250",
+        lambda t: re.search(r"VIBIT: reaped child (\d+) status 250", t[start:]), 10)
+    guest.wait_for("VIBIT poweroff", lambda t: "VIBIT: shell requested poweroff" in t[start:], 10)
+    guest.wait_for("kernel poweroff", lambda t: "VIBIX: power off requested by PID 1" in t[start:], 10)
+    deadline = time.monotonic() + 15 * guest.scale
+    while guest.proc.poll() is None:
+        if time.monotonic() > deadline:
+            raise Failure("QEMU did not exit after the guest powered off")
+        guest.pump(0.05)
+    expect(guest.proc.returncode == 0, f"QEMU exit status {guest.proc.returncode}")
+    log(f"          QEMU exited by itself with status 0; external processes this boot {len(seen)}")
+
+
+def scenario(guest: Guest, log):
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+
+    t0 = time.monotonic()
+    seen = set()
+    step("boot: waiting for VIBIT banner and first prompt")
+    boot(guest)
 
     step("idle: shell must stay quiet and alive for 3 s")
     before = len(guest.output)
@@ -417,7 +460,7 @@ def scenario(guest: Guest, log):
     step("directories: ls, mkdir, rmdir")
     check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "printenv",
                                       "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
-    check_external(guest, "ls -F /", ["bin/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
+    check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
     check_external(guest, "ls /etc/motd", ["/etc/motd"], 0, seen)
     check_external(guest, "ls /tmp", ["keep"], 0, seen)
@@ -566,6 +609,8 @@ def scenario(guest: Guest, log):
     check_refused(guest, "export A=1 | cat",
                   ["vish: export: shell builtins cannot be part of a pipeline yet; nothing was run"])
 
+    data_scenario(guest, step, seen)
+
     step(f"{CYCLES} launch/wait cycles")
     for i in range(CYCLES):
         kind = i % 3
@@ -651,24 +696,154 @@ def scenario(guest: Guest, log):
     check_external(guest, "echo after interrupt", ["after interrupt"], 0, seen)
 
     step("poweroff through VIBIT")
-    guest.expect_shutdown = True
-    start = len(guest.text)
-    guest.send("poweroff")
-    guest.wait_for("shell poweroff request",
-                   lambda t: "vish: asking init to poweroff" in t[start:], 10)
-    reaped = guest.wait_for(
-        "VIBIT reaping the shell with status 250",
-        lambda t: re.search(r"VIBIT: reaped child (\d+) status 250", t[start:]), 10)
-    guest.wait_for("VIBIT poweroff", lambda t: "VIBIT: shell requested poweroff" in t[start:], 10)
-    guest.wait_for("kernel poweroff", lambda t: "VIBIX: power off requested by PID 1" in t[start:], 10)
-    deadline = time.monotonic() + 15 * guest.scale
-    while guest.proc.poll() is None:
-        if time.monotonic() > deadline:
-            raise Failure("QEMU did not exit after the guest powered off")
-        guest.pump(0.05)
-    expect(guest.proc.returncode == 0, f"QEMU exit status {guest.proc.returncode}")
-    log(f"          QEMU exited by itself with status 0; total external processes {len(seen)}")
+    poweroff(guest, log, seen)
     return len(seen)
+
+
+# What boot 1 leaves on the disk: root directory, /docs, two small files and
+# the 60000-byte /big (15 data blocks + 1 indirect block): 20 blocks used.
+FRESH_FREE = DISK_MIB * 256 - 4   # superblock, bitmap, two inode-table blocks
+AFTER_BOOT1 = (FRESH_FREE - 20, 126 - 4)
+# Boot 2 removes /big, /docs/readme and /docs and rewrites /notes. The root
+# directory keeps its one data block (directories never shrink).
+AFTER_BOOT2 = (FRESH_FREE - 2, 126 - 1)
+HOST_TREE = {
+    1: ["/big 60000", "/docs/", "/docs/readme 20", "/notes 23"],
+    2: ["/notes 9"],
+}
+
+
+def data_scenario(guest: Guest, step, seen: set):
+    """Boot 1 part: the fresh /data disk is written through the shell."""
+    step("persistent /data (boot 1): fresh VBFS disk, files, directories, errors")
+    expect_mount(guest, FRESH_FREE, 126)
+    check_external(guest, "ls /data", [], 0, seen)
+    base_pages, base_heap = guest.reaps[-1][1], guest.heap[-1]
+    check_external(guest, "echo first line > /data/notes", [], 0, seen)
+    check_external(guest, "echo second line >> /data/notes", [], 0, seen)
+    check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+    check_external(guest, "mkdir /data/docs", [], 0, seen)
+    check_external(guest, "echo kept across reboots > /data/docs/readme", [], 0, seen)
+    # 60000 bytes: past the 12 direct blocks, so the indirect block is used.
+    check_pipeline(guest, "yes | head -n 30000 > /data/big", [], [141, 0], seen)
+    check_external(guest, "wc -c /data/big", ["  60000 /data/big"], 0, seen)
+    check_external(guest, "ls -F /data", ["big", "docs/", "notes"], 0, seen)
+    check_external(guest, "rmdir /data/docs", ["rmdir: /data/docs: Directory not empty"], 1, seen)
+    check_external(guest, "mkdir /data/docs", ["mkdir: /data/docs: File exists"], 1, seen)
+    long_name = "/data/" + "n" * 28  # VBFS names hold at most 27 bytes
+    check_refused(guest, f"echo x > {long_name}", [f"vish: {long_name}: File name too long"])
+    check_external(guest, "/data/notes", ["/data/notes: cannot execute"], 126, seen)
+    # A scratch file created and removed again returns its inode and block.
+    check_external(guest, "echo scratch > /data/scratch", [], 0, seen)
+    check_external(guest, "rm /data/scratch", [], 0, seen)
+    # VBFS state lives in static kernel buffers: no page or heap byte moves.
+    expect(guest.reaps[-1][1] == base_pages and guest.heap[-1] == base_heap,
+           f"/data operations must not use kernel pages or heap: "
+           f"{base_pages}/{base_heap} before, {guest.reaps[-1][1]}/{guest.heap[-1]} after")
+
+
+def reboot_scenario(guest: Guest, log, phase: int):
+    """Boots 2 and 3: what the previous boot wrote must be on the disk."""
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+    t0 = time.monotonic()
+    seen = set()
+    step(f"boot {phase}: same disk image, waiting for the first prompt")
+    boot(guest)
+    if phase == 2:
+        step("boot 2: files from boot 1 survived the power-off; change and remove them")
+        expect_mount(guest, *AFTER_BOOT1)
+        check_external(guest, "ls -F /data", ["big", "docs/", "notes"], 0, seen)
+        check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+        check_external(guest, "cat /data/docs/readme", ["kept across reboots"], 0, seen)
+        check_external(guest, "wc -c /data/big", ["  60000 /data/big"], 0, seen)
+        check_external(guest, "head -n 2 /data/big", ["y", "y"], 0, seen)
+        check_external(guest, "echo replaced > /data/notes", [], 0, seen)
+        check_external(guest, "rm /data/big", [], 0, seen)
+        check_external(guest, "rm /data/docs/readme", [], 0, seen)
+        check_external(guest, "rmdir /data/docs", [], 0, seen)
+        check_external(guest, "ls -F /data", ["notes"], 0, seen)
+    else:
+        step("boot 3: boot 2's changes survived; every removed block and inode is free")
+        expect_mount(guest, *AFTER_BOOT2)
+        check_external(guest, "ls -F /data", ["notes"], 0, seen)
+        check_external(guest, "cat /data/notes", ["replaced"], 0, seen)
+    step(f"boot {phase}: poweroff through VIBIT")
+    poweroff(guest, log, seen)
+    return len(seen)
+
+
+CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks and (\d+) stale entries; "
+                        r"(\d+) orphan inodes, (\d+) leaked blocks kept")
+
+
+def damage(src: Path, dst: Path, kind: str):
+    """Copy boot 1's disk and damage it the way a hostile image or a power
+    loss could. Test-only: writes raw bytes at the offsets diskfs.rs defines."""
+    img = vbfs.Image(src)
+    data = bytearray(img.data)
+    inode_off = lambda ino: img.inode_start * vbfs.BLOCK + ino * vbfs.INODE_SIZE
+    notes, readme = img.lookup("/notes"), img.lookup("/docs/readme")
+    notes_block, readme_block = img.inode(notes)[2][0], img.inode(readme)[2][0]
+    clear_bit = lambda b: data.__setitem__(vbfs.BLOCK + b // 8, data[vbfs.BLOCK + b // 8] & ~(1 << (b % 8)))
+    if kind == "shared":      # /notes reads /docs/readme's block
+        struct.pack_into("<I", data, inode_off(notes) + 8, readme_block)
+        clear_bit(notes_block)
+    elif kind == "unmarked":  # /notes' block is free in the bitmap
+        clear_bit(notes_block)
+    elif kind == "stale":     # /docs/readme's inode was freed, its entry kept
+        data[inode_off(readme):inode_off(readme) + vbfs.INODE_SIZE] = bytes(vbfs.INODE_SIZE)
+        clear_bit(readme_block)
+    dst.write_bytes(data)
+
+
+def damaged_scenario(guest: Guest, log, kind: str):
+    """Boot one damaged copy of boot 1's disk."""
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+    t0 = time.monotonic()
+    seen = set()
+    step(f"damaged disk ({kind}): mount check")
+    boot(guest)
+    if kind == "shared":
+        line = "VIBIX: /data: not mounted: inconsistent: a block is referenced twice"
+        expect(line in guest.text, f"a block shared by two files must be refused: {line!r} missing")
+        check_refused(guest, "echo x > /data/f", ["vish: /data/f: Read-only file system"])
+    else:
+        m = CHECK_LINE.search(guest.text)
+        expect(m is not None, f"damaged disk ({kind}): no check line")
+        counts = tuple(int(g) for g in m.groups())
+        want = (1, 0, 0, 0) if kind == "unmarked" else (0, 1, 0, 0)
+        expect(counts == want, f"damaged disk ({kind}): check reported {counts}, expected {want}")
+        if kind == "unmarked":
+            # The re-marked block stays /notes': a new file must not get it.
+            check_external(guest, "echo new file > /data/new", [], 0, seen)
+            check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+            check_external(guest, "cat /data/new", ["new file"], 0, seen)
+        else:
+            check_external(guest, "ls /data/docs", [], 0, seen)
+            check_external(guest, "rmdir /data/docs", [], 0, seen)
+    poweroff(guest, log, seen)
+    return len(seen)
+
+
+def host_check(disk: Path, label: str, log):
+    error, report = vbfs.Image(disk).check()
+    expect(error is None and not any(report.values()),
+           f"host check of the disk after {label}: {error or report}")
+
+
+def host_view(disk: Path, after: int, log):
+    """Supplementary: the host reads the image the guest wrote with vbfs.py
+    (format and layout agree between kernel and host tool)."""
+    img = vbfs.Image(disk)
+    tree = list(img.tree())
+    free = img.free()
+    log(f"          host view of the disk after boot {after}: {tree}, free {free}")
+    expect(tree == HOST_TREE[after], f"host view after boot {after}: expected {HOST_TREE[after]}, got {tree}")
+    expected_free = AFTER_BOOT1 if after == 1 else AFTER_BOOT2
+    expect(free == expected_free, f"host view after boot {after}: free {free}, expected {expected_free}")
+    host_check(disk, f"boot {after}", log)
 
 
 def main() -> int:
@@ -692,25 +867,54 @@ def main() -> int:
         steps.append(line)
         print(line, flush=True)
 
-    guest = Guest(args.qemu, args.accel, args.kernel, scale=1.0 if args.accel == "kvm" else 3.0)
-    verdict, code = "FAIL", 1
+    # A fresh VBFS image per run, attached to all three boots.
+    disk = log_path.parent / f"disk-{args.accel}.img"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    vbfs.mkfs(disk, DISK_MIB)
+    scale = 1.0 if args.accel == "kvm" else 3.0
+    guests = []
+    verdict, code, launched = "FAIL", 1, 0
     try:
-        guest.start()
-        launched = scenario(guest, log)
+        for phase in (1, 2, 3):
+            guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=disk)
+            guests.append(guest)
+            guest.start()
+            launched += scenario(guest, log) if phase == 1 else reboot_scenario(guest, log, phase)
+            guest.stop()
+            if phase < 3:
+                host_view(disk, phase, log)
+            if phase == 1:
+                # Damaged copies of boot 1's disk; boots 2 and 3 use the original.
+                for kind in ("shared", "unmarked", "stale"):
+                    copy = disk.with_name(f"{disk.stem}-{kind}.img")
+                    damage(disk, copy, kind)
+                    guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=copy)
+                    guests.append(guest)
+                    guest.start()
+                    launched += damaged_scenario(guest, log, kind)
+                    guest.stop()
+                    if kind != "shared":
+                        host_check(copy, f"the {kind} repair boot", log)
+            if phase == 3:
+                host_check(disk, "boot 3", log)
         verdict, code = "PASS", 0
-        log(f"PASS ({args.accel}): {launched} external commands")
+        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk "
+            f"and 3 boots of damaged copies")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
-        log(f"          serial bytes dropped by the kernel so far: {guest.dropped}")
+        if guests:
+            log(f"          serial bytes dropped by the kernel so far: {guests[-1].dropped}")
     finally:
-        guest.stop()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_bytes(bytes(guest.output))
+        for phase, guest in enumerate(guests, 1):
+            guest.stop()
+            path = log_path if phase == 1 else log_path.with_name(f"{log_path.stem}-run{phase}{log_path.suffix}")
+            path.write_bytes(bytes(guest.output))
+            print(f"serial log: {path}")
         with open(log_path.with_suffix(".steps"), "w") as fh:
-            fh.write(f"command: {' '.join(getattr(guest, 'command', []))}\n")
-            fh.write(f"kernel: {args.kernel}\nverdict: {verdict}\n")
+            for guest in guests:
+                fh.write(f"command: {' '.join(getattr(guest, 'command', []))}\n")
+            fh.write(f"kernel: {args.kernel}\ndisk: {disk}\nverdict: {verdict}\n")
             fh.write("\n".join(steps) + "\n")
-        print(f"serial log: {log_path}")
     return code
 
 

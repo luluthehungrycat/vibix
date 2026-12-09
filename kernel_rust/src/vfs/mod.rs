@@ -17,6 +17,7 @@ pub mod initramfs;
 pub mod rootfs;
 pub mod tty;
 pub mod tmpfs;
+pub mod diskfs;
 
 //==============================================================================
 // Vnode type flags (Unix-style mode bits)
@@ -61,6 +62,7 @@ pub const VFS_MAX_COMPONENTS: usize = 16;
 //==============================================================================
 
 pub const ENOENT:  i32 = 2;
+pub const EIO:     i32 = 5;
 pub const EBADF:   i32 = 9;
 pub const ENOMEM:  i32 = 12;
 pub const EACCES:  i32 = 13;
@@ -123,6 +125,7 @@ pub enum FsType {
     DevFS     = 1,
     InitramFS = 2,
     TmpFS     = 3,
+    DiskFS    = 4,
 }
 
 //==============================================================================
@@ -295,6 +298,7 @@ pub fn vfs_lookup(dir: &mut Vnode, name: &[u8]) -> Result<&'static mut Vnode, i3
             Err(ENOENT)
         }
         FsType::TmpFS => unsafe { crate::vfs::tmpfs::tmpfs_lookup(dir, name) },
+        FsType::DiskFS => unsafe { crate::vfs::diskfs::diskfs_lookup(dir, name) },
     }
 }
 
@@ -492,8 +496,13 @@ pub fn split_parent(path: &[u8]) -> Result<(&[u8], &[u8]), i32> {
     Ok((parent, name))
 }
 
-/// Create a regular file at absolute `path`. Only tmpfs directories accept
-/// new files; every other directory is part of a read-only file system.
+/// Writable file systems: tmpfs at /tmp and VBFS at /data. Every other
+/// directory is part of a read-only file system.
+pub fn writable(fs: FsType) -> bool {
+    matches!(fs, FsType::TmpFS | FsType::DiskFS)
+}
+
+/// Create a regular file at absolute `path` in a writable file system.
 pub fn vfs_create(path: &[u8]) -> Result<&'static mut Vnode, i32> {
     let (parent, name) = split_parent(path)?;
     let dir = vfs_resolve(parent)?;
@@ -502,6 +511,7 @@ pub fn vfs_create(path: &[u8]) -> Result<&'static mut Vnode, i32> {
     }
     match dir.fs_type {
         FsType::TmpFS => unsafe { crate::vfs::tmpfs::tmpfs_create(dir, name) },
+        FsType::DiskFS => unsafe { crate::vfs::diskfs::diskfs_create(dir, name) },
         _ => Err(EROFS),
     }
 }
@@ -556,6 +566,37 @@ pub unsafe fn vfs_init() {
     } else {
         let mut serial = crate::serial::SerialPort::new();
         serial.writestrs(&["VFS: WARNING — mount /tmp failed.\n"]);
+    }
+
+    // Slot 3: "/data" → VBFS on the ATA disk, when one is attached and
+    // formatted. Without it /data stays an empty read-only directory.
+    {
+        use core::fmt::Write;
+        let mut serial = crate::serial::SerialPort::new();
+        match crate::vfs::diskfs::diskfs_mount() {
+            Ok(root) => {
+                if crate::vfs::mount::mount_add("/data", root, FsType::DiskFS, 0) == 0 {
+                    if let Some(mnt) = crate::vfs::mount::mount_find(b"/data") {
+                        crate::vfs::rootfs::DATA_DIR.mount = Some(mnt);
+                    }
+                    let (blocks, free, inodes) = crate::vfs::diskfs::free_counts();
+                    let _ = write!(serial,
+                        "VIBIX: /data: VBFS on ata0, {} blocks of 4096 bytes, {} free, {} inodes free\n",
+                        blocks, free, inodes);
+                    let r = crate::vfs::diskfs::check_report();
+                    if r.blocks_marked + r.entries_removed + r.orphan_inodes + r.leaked_blocks != 0 {
+                        let _ = write!(serial,
+                            "VIBIX: /data: check repaired {} block marks and {} stale entries; {} orphan inodes, {} leaked blocks kept\n",
+                            r.blocks_marked, r.entries_removed, r.orphan_inodes, r.leaked_blocks);
+                    }
+                } else {
+                    serial.writestrs(&["VIBIX: /data: not mounted: mount table full\n"]);
+                }
+            }
+            Err(why) => {
+                let _ = write!(serial, "VIBIX: /data: not mounted: {}\n", why);
+            }
+        }
     }
 
     // 5. Register VFS syscalls (12-17)
@@ -1034,7 +1075,7 @@ fn sys_unlink(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
         if target.mode & V_DIR == V_DIR {
             return (-EISDIR as i64) as u64;
         }
-        if target.fs_type != FsType::TmpFS {
+        if !writable(target.fs_type) {
             return (-EROFS as i64) as u64;
         }
         let (parent, name) = match split_parent(abs) {
@@ -1045,7 +1086,12 @@ fn sys_unlink(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
             Ok(vn) => vn,
             Err(e) => return (-e as i64) as u64,
         };
-        (crate::vfs::tmpfs::tmpfs_unlink(dir, name) as i64) as u64
+        let rc = match dir.fs_type {
+            FsType::TmpFS => crate::vfs::tmpfs::tmpfs_unlink(dir, name),
+            FsType::DiskFS => crate::vfs::diskfs::diskfs_unlink(dir, name),
+            _ => -EROFS,
+        };
+        (rc as i64) as u64
     }
 }
 
@@ -1082,10 +1128,12 @@ fn sys_mkdir(path: u64, _mode: u64, _arg3: u64, _arg4: u64) -> u64 {
         if dir.mode & V_DIR != V_DIR {
             return (-ENOTDIR as i64) as u64;
         }
-        if dir.fs_type != FsType::TmpFS {
-            return (-EROFS as i64) as u64;
-        }
-        match crate::vfs::tmpfs::tmpfs_mkdir(dir, name) {
+        let made = match dir.fs_type {
+            FsType::TmpFS => crate::vfs::tmpfs::tmpfs_mkdir(dir, name),
+            FsType::DiskFS => crate::vfs::diskfs::diskfs_mkdir(dir, name),
+            _ => return (-EROFS as i64) as u64,
+        };
+        match made {
             Ok(_) => 0,
             Err(e) => (-e as i64) as u64,
         }
@@ -1110,7 +1158,7 @@ fn sys_rmdir(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
         if abs == b"/" || crate::vfs::mount::mount_find(abs).is_some() {
             return (-EBUSY as i64) as u64;
         }
-        if target.fs_type != FsType::TmpFS {
+        if !writable(target.fs_type) {
             return (-EROFS as i64) as u64;
         }
         let (parent, name) = match split_parent(abs) {
@@ -1121,7 +1169,12 @@ fn sys_rmdir(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
             Ok(vn) => vn,
             Err(e) => return (-e as i64) as u64,
         };
-        (crate::vfs::tmpfs::tmpfs_rmdir(dir, name) as i64) as u64
+        let rc = match dir.fs_type {
+            FsType::TmpFS => crate::vfs::tmpfs::tmpfs_rmdir(dir, name),
+            FsType::DiskFS => crate::vfs::diskfs::diskfs_rmdir(dir, name),
+            _ => -EROFS,
+        };
+        (rc as i64) as u64
     }
 }
 

@@ -1,8 +1,8 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.5  
+**Version:** 2.6  
 **Status:** Stable  
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-09
 
 This document defines the VIBIX system call interface — the contract between
 user-mode programs and the kernel.  Any program targeting VIBIX must follow
@@ -155,6 +155,7 @@ indicates an error, and `errno` contains the specific error code.
 |------|-----------------|--------------------------------------|
 | 1    | `EPERM`         | Operation not permitted              |
 | 2    | `ENOENT`        | No such file or directory            |
+| 5    | `EIO`           | I/O error (disk transfer failed, or a VBFS block pointer is out of range) |
 | 9    | `EBADF`         | Bad file descriptor                  |
 | 11   | `EAGAIN`        | The call blocked; retry it (see [Blocking calls](#blocking-calls)) |
 | 12   | `ENOMEM`        | Out of memory                        |
@@ -169,8 +170,8 @@ indicates an error, and `errno` contains the specific error code.
 | 23   | `ENFILE`        | File table overflow                  |
 | 24   | `EMFILE`        | Too many open files                  |
 | 25   | `ENOTTY`        | Inappropriate ioctl for device       |
-| 27   | `EFBIG`         | File too large (tmpfs: 256 KiB)      |
-| 28   | `ENOSPC`        | No space left (tmpfs: 32 files, 2 MiB) |
+| 27   | `EFBIG`         | File too large (tmpfs: 256 KiB; VBFS: 4 243 456 bytes) |
+| 28   | `ENOSPC`        | No space left (tmpfs: 32 files, 2 MiB; VBFS: free blocks or inodes) |
 | 29   | `ESPIPE`        | Illegal seek                         |
 | 30   | `EROFS`         | Read-only filesystem                 |
 | 32   | `EPIPE`         | Broken pipe (no reader left)         |
@@ -767,26 +768,52 @@ devices; `/tmp` is a writable in-memory tmpfs: directories (`mkdir`/`rmdir`)
 and regular files whose data lives in physical pages (at most 32 files and
 directories together, 256 KiB per file, 2 MiB in total). A tmpfs file's pages are freed when the file is truncated,
 or when it has been unlinked and its last open description is closed.
+`/data` is VBFS, a persistent file system on the primary ATA disk (see
+"Persistent storage at /data" below); without a formatted disk it is an
+empty read-only directory.
+
+**Persistent storage at /data:** the kernel mounts VBFS at boot when an ATA
+disk is attached to the primary IDE channel (QEMU:
+`-drive file=IMAGE,format=raw,if=ide,index=0`) and carries a VBFS
+superblock; the boot log says `VIBIX: /data: VBFS on ata0, <n> blocks of
+4096 bytes, <f> free, <i> inodes free` or `VIBIX: /data: not mounted: <why>`.
+`integration/vbfs.py mkfs IMAGE` formats an image; the format is specified in
+`kernel_rust/src/vfs/diskfs.rs`. Files and directories behave as in tmpfs
+(create, append, truncate, unlink while open, mkdir, rmdir), with these limits:
+126 files and directories, names of at most 27 bytes (`-ENAMETOOLONG`),
+4 243 456 bytes per file (`-EFBIG`), the disk size (`-ENOSPC`). Writes are
+write-through: when a call that changed `/data` returns, its data and
+metadata are on the disk and the drive cache is flushed. A directory keeps
+its blocks when entries are removed. There is no journal: a power loss
+during a call can lose that call's data or leak blocks. Mounting checks the
+disk first: an image in which two files share a block, an inode has two
+names, or a pointer leaves the data area is not mounted (`VIBIX: /data: not
+mounted: inconsistent: ...`), since using it would mix data between files.
+What a power loss can leave is repaired (a used block marked free is marked
+used, an entry naming a freed inode is removed) or kept (orphan inodes,
+leaked blocks), and reported in
+`VIBIX: /data: check repaired <m> block marks and <e> stale entries; <o> orphan inodes, <l> leaked blocks kept`.
 
 **Arguments:**
 - `rdi` = `path`: Path string; a relative path is resolved against the
   caller's working directory (see `chdir`).
 - `rsi` = `flags`: Open flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_APPEND=0x8,
   O_CREAT=0x200, O_TRUNC=0x400). O_CREAT creates a missing file in a tmpfs
-  directory. O_TRUNC empties a tmpfs file opened for writing. O_APPEND makes
+  or VBFS directory. O_TRUNC empties a writable file opened for writing. O_APPEND makes
   every write on this description (syscalls 1 and 15) start at the current end
   of file. O_EXCL is not supported.
 - `rdx` = `mode`: Permission bits (ignored for MVP).
 
 **Return:** File descriptor (>= 0) on success, or negative errno on error:
 - `-ENOENT`: Path not found (or, with O_CREAT, its directory not found).
-- `-EROFS`: O_CREAT for a missing path outside tmpfs, or write access to a
+- `-EROFS`: O_CREAT for a missing path outside tmpfs and VBFS, or write access to a
   vnode without a write operation (initramfs files).
 - `-EISDIR`: Write access to a directory.
 - `-ENOTDIR`: A path component that must be a directory is not one.
-- `-ENOSPC`: O_CREAT with all 32 tmpfs file slots in use.
-- `-ENAMETOOLONG`: Path longer than 255 bytes, or a tmpfs name longer
-  than 63 bytes.
+- `-ENOSPC`: O_CREAT with all 32 tmpfs file slots (or all VBFS inodes) in use.
+- `-ENAMETOOLONG`: Path longer than 255 bytes, or a name longer than 63 bytes
+  (tmpfs) or 27 bytes (VBFS).
+- `-EIO`: The disk transfer failed (VBFS).
 - `-ENFILE`: Open file table full.
 - `-EMFILE`: Process fd table full.
 
@@ -1042,9 +1069,9 @@ char *getcwd(char *buf, size_t size);
 int unlink(const char *path);
 ```
 
-**Description:** Removes a file name. Only tmpfs files can be removed; an open
-file stays readable and writable through its descriptors until the last one is
-closed, and its pages are freed then.
+**Description:** Removes a file name. Only tmpfs and VBFS files can be removed;
+an open file stays readable and writable through its descriptors until the last
+one is closed, and its pages or disk blocks are freed then.
 
 **Return:** 0 on success, or negative errno:
 - `-ENOENT`: No such file.
@@ -1059,12 +1086,12 @@ closed, and its pages are freed then.
 int mkdir(const char *path, int mode);
 ```
 
-**Description:** Creates an empty directory. Only tmpfs directories accept new
-entries; `mode` is ignored (directories are 0755).
+**Description:** Creates an empty directory. Only tmpfs and VBFS directories
+accept new entries; `mode` is ignored (directories are 0755).
 
 **Return:** 0, or `-EEXIST` (the path exists), `-ENOENT` (parent missing),
-`-ENOTDIR`, `-EROFS` (outside tmpfs), `-ENOSPC` (no free tmpfs slot),
-`-ENAMETOOLONG`.
+`-ENOTDIR`, `-EROFS` (outside tmpfs and VBFS), `-ENOSPC` (no free tmpfs slot
+or VBFS inode or block), `-ENAMETOOLONG`, `-EIO`.
 
 ---
 
@@ -1074,11 +1101,12 @@ entries; `mode` is ignored (directories are 0755).
 int rmdir(const char *path);
 ```
 
-**Description:** Removes an empty tmpfs directory. A directory that is still
+**Description:** Removes an empty tmpfs or VBFS directory. A directory that is still
 open stays usable through its descriptors until closed.
 
 **Return:** 0, or `-ENOENT`, `-ENOTDIR` (not a directory), `-ENOTEMPTY`,
-`-EBUSY` (`/` or a mount point such as `/tmp`), `-EROFS` (outside tmpfs).
+`-EBUSY` (`/` or a mount point such as `/tmp` or `/data`), `-EROFS` (outside
+tmpfs and VBFS), `-EIO`.
 
 ---
 
@@ -1106,6 +1134,7 @@ unknown request), `-EFAULT` (bad `arg`).
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-09 | 2.6     | Persistent VBFS at /data on the ATA disk (open/unlink/mkdir/rmdir; EIO); a CPU exception in ring 3 terminates only that process (status 128 + signal) |
 | 2026-12-08 | 2.5     | ioctl (34): TIOCGWINSZ and TCGETS/TCSETS* on the terminal; memory layout corrected (flat stack after the image, brk from 0x5000000) |
 | 2026-12-08 | 2.4     | tcsetattr applies ICANON/ECHO/ISIG (raw mode); tcgetattr reports them; tcgetattr/tcsetattr errors are negative |
 | 2026-12-08 | 2.3     | tmpfs directories: mkdir (32), rmdir (33), EBUSY, ENOTEMPTY; getdents continues across calls and reports real d_type; /bin, /sbin, /etc list their files |

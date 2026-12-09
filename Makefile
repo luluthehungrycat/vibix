@@ -110,6 +110,10 @@ vibix.elf: boot.o
 
 QEMU        = /usr/bin/qemu-system-x86_64
 QEMU_FLAGS  = -accel kvm -kernel vibix.elf -m 512M -no-reboot -no-shutdown
+# DISK=image attaches a VBFS image (integration/vbfs.py mkfs) as /data.
+ifdef DISK
+QEMU_FLAGS += -drive file=$(DISK),format=raw,if=ide,index=0,media=disk
+endif
 
 run: $(USR_BIN) vibix.elf
 	$(QEMU) $(QEMU_FLAGS) -L /usr/share/qemu -serial stdio -display none
