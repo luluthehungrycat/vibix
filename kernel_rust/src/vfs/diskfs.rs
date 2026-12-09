@@ -26,7 +26,10 @@
 // on the medium when its system call returns. The block last read or
 // written stays in DATA_BUF, so small appends do not re-read it. A power
 // loss inside an operation can leak blocks or lose that operation's data;
-// there is no journal or fsck yet.
+// there is no journal. Mounting runs check_and_repair: images whose blocks
+// or inodes are shared, or whose pointers leave the data area, are refused
+// (they would mix data between files); what a power loss can leave behind
+// is repaired or reported.
 //
 // Every on-disk inode has one in-memory Vnode (NODES[ino]), so vnode
 // references stay valid as long as the inode exists. A file or directory
@@ -126,6 +129,8 @@ static mut CACHED: u32 = 0;
 static mut UNFLUSHED: bool = false;
 static mut IND_BUF: Block = Block([0; BLOCK]);
 static mut DIR_BUF: Block = Block([0; BLOCK]);
+/// Mount check: one bit per block, set when an inode references it.
+static mut SEEN: Block = Block([0; BLOCK]);
 
 static DISKFS_DIR_OPS: VnodeOps = VnodeOps {
     open:    Some(diskfs_open as VnOpen),
@@ -724,6 +729,136 @@ unsafe fn diskfs_write(vnode: *mut Vnode, buf: *const u8, len: usize, offset: &m
 // Mount
 //==============================================================================
 
+/// What the mount check changed or tolerated (all zero on a clean disk).
+#[derive(Default, Clone, Copy)]
+pub struct CheckReport {
+    /// Referenced blocks the bitmap had as free: now marked used.
+    pub blocks_marked: u32,
+    /// Directory entries naming a free inode: removed.
+    pub entries_removed: u32,
+    /// Live inodes no directory names (unreachable, kept).
+    pub orphan_inodes: u32,
+    /// Blocks marked used that no inode references (unreachable, kept).
+    pub leaked_blocks: u32,
+}
+
+static mut REPORT: CheckReport = CheckReport {
+    blocks_marked: 0, entries_removed: 0, orphan_inodes: 0, leaked_blocks: 0,
+};
+
+pub fn check_report() -> CheckReport {
+    unsafe { REPORT }
+}
+
+/// Record that an inode references block `b`.
+unsafe fn claim(b: u32) -> Result<(), &'static str> {
+    if b == 0 {
+        return Ok(());
+    }
+    if b < SB.data_start || b >= SB.total_blocks {
+        return Err("inconsistent: block pointer outside the data area");
+    }
+    let (byte, bit) = ((b / 8) as usize, 1u8 << (b % 8));
+    if SEEN.0[byte] & bit != 0 {
+        return Err("inconsistent: a block is referenced twice");
+    }
+    SEEN.0[byte] |= bit;
+    if BITMAP.0[byte] & bit == 0 {
+        BITMAP.0[byte] |= bit;
+        BITMAP_DIRTY[byte / SECTOR] = true;
+        REPORT.blocks_marked += 1;
+    }
+    Ok(())
+}
+
+/// Mount-time consistency check. The kernel trusts the bitmap when it
+/// allocates and frees, so a block that two files share, or that a file
+/// uses while the bitmap calls it free, would let one file's data appear in
+/// another. Such images are refused; the states a power loss between a data
+/// and a metadata write can leave are repaired (referenced block marked
+/// free, entry naming a freed inode) or reported (orphan inode, leaked block).
+unsafe fn check_and_repair() -> Result<(), &'static str> {
+    REPORT = CheckReport::default();
+    SEEN.0.fill(0);
+    for ino in 1..SB.inode_count {
+        let di = INODES[ino as usize];
+        if di.mode == 0 {
+            continue;
+        }
+        let kind = di.mode & 0o170000;
+        if kind != V_DIR && kind != V_FILE {
+            return Err("inconsistent: inode with an unknown file type");
+        }
+        if di.size as u64 > MAX_FILE_BYTES || (kind == V_DIR && di.size as usize % DIRENT_SIZE != 0) {
+            return Err("inconsistent: impossible inode size");
+        }
+        for &b in di.direct.iter() {
+            claim(b)?;
+        }
+        if di.indirect != 0 {
+            claim(di.indirect)?;
+            read_block(di.indirect, &mut IND_BUF).map_err(|_| "cannot read an indirect block")?;
+            for i in 0..NINDIRECT {
+                claim(le32(&IND_BUF.0, i * 4))?;
+            }
+        }
+    }
+    // Every live inode but the root must be named exactly once.
+    let mut refs = [0u8; MAX_INODES];
+    for dir in 1..SB.inode_count {
+        if INODES[dir as usize].mode & 0o170000 != V_DIR {
+            continue;
+        }
+        let mut bad = false;
+        let mut stale = [0u64; 16];
+        let mut nstale = 0usize;
+        let scanned = dir_scan(dir, |off, ino, _| {
+            if ino >= SB.inode_count || ino == ROOT_INO {
+                bad = true;
+                return true;
+            }
+            if INODES[ino as usize].mode == 0 {
+                if nstale == stale.len() {
+                    bad = true;
+                    return true;
+                }
+                stale[nstale] = off;
+                nstale += 1;
+                return false;
+            }
+            refs[ino as usize] = refs[ino as usize].saturating_add(1);
+            false
+        });
+        if scanned.is_err() {
+            return Err("cannot read a directory");
+        }
+        if bad {
+            return Err("inconsistent: bad directory entry");
+        }
+        for &off in &stale[..nstale] {
+            dir_remove(dir, off).map_err(|_| "cannot repair a directory")?;
+            REPORT.entries_removed += 1;
+        }
+    }
+    for ino in 2..SB.inode_count as usize {
+        if INODES[ino].mode == 0 {
+            continue;
+        }
+        match refs[ino] {
+            0 => REPORT.orphan_inodes += 1,
+            1 => {}
+            _ => return Err("inconsistent: an inode has more than one name"),
+        }
+    }
+    for b in SB.data_start..SB.total_blocks {
+        let (byte, bit) = ((b / 8) as usize, 1u8 << (b % 8));
+        if BITMAP.0[byte] & bit != 0 && SEEN.0[byte] & bit == 0 {
+            REPORT.leaked_blocks += 1;
+        }
+    }
+    sync_meta().map_err(|_| "cannot write the repaired metadata")
+}
+
 /// Detect the disk, check the superblock and load the bitmap and inode
 /// table. Returns the root directory, or why nothing was mounted.
 pub unsafe fn diskfs_mount() -> Result<&'static mut Vnode, &'static str> {
@@ -765,8 +900,9 @@ pub unsafe fn diskfs_mount() -> Result<&'static mut Vnode, &'static str> {
         let dst = (INODES.as_mut_ptr() as *mut u8).add(i as usize * BLOCK);
         ptr::copy_nonoverlapping(DIR_BUF.0.as_ptr(), dst, BLOCK);
     }
-    if INODES[ROOT_INO as usize].mode & V_DIR != V_DIR {
+    if INODES[ROOT_INO as usize].mode & 0o170000 != V_DIR {
         return Err("root inode is not a directory");
     }
+    check_and_repair()?;
     vnode_for(ROOT_INO).map_err(|_| "root inode is not valid")
 }

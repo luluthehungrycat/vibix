@@ -583,6 +583,12 @@ pub unsafe fn vfs_init() {
                     let _ = write!(serial,
                         "VIBIX: /data: VBFS on ata0, {} blocks of 4096 bytes, {} free, {} inodes free\n",
                         blocks, free, inodes);
+                    let r = crate::vfs::diskfs::check_report();
+                    if r.blocks_marked + r.entries_removed + r.orphan_inodes + r.leaked_blocks != 0 {
+                        let _ = write!(serial,
+                            "VIBIX: /data: check repaired {} block marks and {} stale entries; {} orphan inodes, {} leaked blocks kept\n",
+                            r.blocks_marked, r.entries_removed, r.orphan_inodes, r.leaked_blocks);
+                    }
                 } else {
                     serial.writestrs(&["VIBIX: /data: not mounted: mount table full\n"]);
                 }
