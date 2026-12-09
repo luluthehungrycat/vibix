@@ -1,5 +1,64 @@
 # Changelog
 
+## 2026-12-07
+
+### External-command workflow: VIBIX → VIBIT → VISH → GVIBU
+- **`integration/` (new)**: `manifest.json` declares the sibling repos, artifact builds,
+  formats and initramfs destinations (`sbin/init` = VIBIT, `bin/vish` = Rust VISH ELF,
+  `bin/{true,false,echo,printenv}` = GVIBU multicall ELF). `build.py` builds them, writes a
+  deterministic USTAR, builds the kernel in a synced copy (`integration/out/kernel-src`), and
+  records commits, dirty/untracked paths, tool versions and SHA-256 sums. `acceptance.py`
+  drives the real shell over serial: idle, exact output/status of external `true`, `false`,
+  `echo` (quoted args, absolute path), `printenv` + `export`, `command not found` (127),
+  pipe/redirect rejection with no process started, 100 launch/wait cycles, `exit` and Ctrl-C
+  respawn, and `poweroff` through VIBIT with QEMU exiting by itself. `README.md` documents it.
+- **`Makefile`**: `integration` and `integration_test ACCEL=kvm|tcg` targets.
+- **`kernel_rust/src/syscall.rs`**: `exit` prints `VIBIX: PID <pid> exited with code <code>`
+  (full decimal) as lifecycle evidence. `reboot` prints the requesting PID, uses the 8042 reset
+  line for restart and ACPI port 0x604 for power off, waits about 1 s, and then reports
+  `... did not take effect` and returns `u64::MAX` instead of running on silently.
+- **`kernel_rust/src/vfs/tty.rs`**: Ctrl-C delivered to a blocked reader now discards pending
+  input and wakes the reader without queuing a newline. The old newline outlived the reader
+  killed by SIGINT and reached the respawned shell (NASM VISH treated it as EOF and exited;
+  Rust VISH printed an extra prompt). Without a blocked reader the newline is still queued.
+- **`SYSCALL.md`**: new "Process startup and lifecycle contract" (entry registers/stack,
+  clobbers, exec errors and 127/126 mapping, fd inheritance, waitpid retry, tty SIGINT,
+  lifecycle lines, exit-status shutdown protocol 250/251). Corrected `fork` (eager per-page
+  copy, no shared user memory), `waitpid` (raw u64 status, 0 after a blocking wait, WNOHANG),
+  and `reboot`.
+- **`ROADMAP.md`**: recorded the demonstrated workflow, ordered userspace milestones, and
+  known gaps. **`test_kernel.py`**: expects the `VIBIT v0.3.0` banner. **`.gitignore`**:
+  ignores `integration/out/`.
+- **Cross-repo dependencies**: vibit `claude/exit-status-shutdown`, vish
+  `claude/external-commands`, gvibu `claude/rlib-panic-handler-feature`.
+- **Test results**: `integration/acceptance.py` PASS on the committed tree on KVM (3/3) and TCG (2/2), 113 external
+  processes each, highest PID > 99, QEMU exit status 0. With the tty change reverted, the
+  Ctrl-C step fails as expected (`respawned shell consumed input nobody typed`). `make test`,
+  `make test_vibit` and `make test_exec_argv_env` pass; anti-cheat passes. `make test_vibit`
+  had failed with "more than two shells were reaped" before the tty fix. `make test_tty_sigint`
+  was not run: its DEBUG fixture source is not in this tree.
+
+## 2026-10-22
+
+### Close argv/env runtime-evidence review findings
+- **Review rounds 8–10**: Round 8 passed the R7 cleanup and boundary-guard fixes. Round 9 found two DEBUG runtime-gate false positives: a scheduled-frame marker could be observed after ELF success or for another PID, and failed-exec preservation could pass without proving stack construction. The harness now requires matching armed/observed exec PIDs, ordered observation before flat/ELF success, and exactly one mapped stack page before the old-image preservation marker; the DEBUG hook returns injected `ENOMEM` only at that construction point. Round 10 confirmed those gates reject the reported counterexamples, then found QEMU completion could trigger on partial `EXEC ABI ELF PASS` before the newline while evidence parsing requires the complete line. Extracted the completion predicate and added a partial-marker regression.
+- **Validation**: The new partial-marker regression failed before the helper existed, then passed with the newline-gated predicate. `make -j1 test_exec_argv_env_debug` passed under QEMU TCG with correlated scheduled-frame startup and post-construction failure preservation; release `make -j1 test_exec_argv_env` passed flat/ELF ABI checks. `make -j1 DEBUG=1 test_elf_rollback` also passed after the R9 fixes. `python3 -m py_compile test_kernel.py`, synthetic evidence regressions, anti-cheat, and `git diff --check` passed. Review round 11 failed with provider HTTP 429 and returned no review; round 12 found no actionable findings by static inspection. No commit or push.
+
+### Verify production argv/env limits and ELF exec startup
+- **`test_kernel.py`, `Makefile`**: Extended the disposable-initramfs production syscall probe to exercise argv-vector and string reads across an unmapped page boundary (`-EFAULT`), 33-entry and over-budget strings (`-E2BIG`), exact acceptance of 32 entries totaling 2048 bytes, and a second ELF exec validating RDI/RSI/RDX, aligned RSP, stack vectors, and full argv/env strings. Added ELF fixture assembly/linking and distinct flat/ELF completion markers.
+- **Validation**: `python3 -m py_compile test_kernel.py`, `make -j1 test_exec_argv_env` (anti-cheat and QEMU TCG), `make -j1 test` (exit 0; anti-cheat and ordinary QEMU kernel/userspace checks), and `git diff --check` passed. QEMU observed both flat and ELF PASS markers, no panic/exception, and byte-for-byte initramfs restoration. The ordinary test target rebuilt the ignored `userspace/initramfs.tar` as part of its standard build. The earlier exact-string fixture assertion initially failed because its test loop included the NUL byte; corrected the fixture and reran successfully. No production kernel code changed in this follow-up.
+- **Review rounds 6–8**: Round 6 corrected the vector-boundary fixture's duplicated image base; round 7 corrected process-group thread scanning, byte-safe procfs parsing, and execution of the boundary guard; round 8 passed the R7 fixes. See the entries above for integrated QEMU evidence and the latest round-9 remediation.
+
+## 2026-10-21
+
+### Define exec argv/env startup ABI
+- **`kernel_rust/src/process.rs`, `kernel_rust/src/paging.rs`**: Copy bounded path, argv, and envp bytes only from present user-accessible mappings before loading or committing a replacement; install the shared argc/argv/envp stack layout for flat and ELF images; return argc/argv/envp registers only on successful exec. DEBUG fixtures cover valid, empty, malformed, unterminated, and stack-layout cases. Large fixture buffers use static storage to avoid overflowing the boot stack.
+- **`kernel/syscall_entry.asm`**: Preserve ordinary syscall argument-register clearing and restore the one-shot exec startup registers on both the normal sysret and scheduled synthetic-frame paths.
+- **`SYSCALL.md`**: Document vector lifetime, stack/register representation, limits, errno cases, and the separate PID 1 startup convention.
+- **`kernel_rust/src/elf.rs`, `kernel_rust/src/lib.rs`, `test_kernel.py`, `Makefile`**: Expose a quiet DEBUG ELF fixture, check scheduled-frame register restoration, and add a disposable-initramfs QEMU test that exercises production `exec` input copying and flat-image startup.
+- **`test_kernel.py`, `Makefile`**: Snapshot the existing initramfs before cleanup, protect setup with `try/finally`, compare complete NUL-terminated argv/env strings, and run the kernel build in an owned process group. Cleanup now terminates the group before archive restoration, including timeout paths.
+- **Validation**: `make -j1 DEBUG=1 test_elf_rollback` passed with the final rollback, input-vector, flat/ELF stack-vector, and no panic/exception markers. `make clean && make -j1 test` passed, including anti-cheat and the ordinary QEMU kernel/userspace suite. `make -j1 test_exec_argv_env` passed under QEMU TCG: invalid argv returned `-EFAULT` without replacing the caller, then successful flat exec received the expected RDI/RSI/RDX, stack vectors, and argument/environment strings; the original initramfs archive was restored byte-for-byte. The scheduled synthetic-frame path is source-checked but was not forced by runtime exec, and ELF entry-register delivery and GVIBU command output/status remain unverified. The prior disposable VIBIT boot-readiness probe passed; its aggregate `make test_vibit` was blocked at Python TCP socket creation (`PermissionError`). Independent review rounds found and closed one scheduler-frame issue; the latest review found no findings. No commit or push.
+- **Follow-up validation**: `python3 -m py_compile test_kernel.py`, the persistent slow-descendant cleanup regression, `make -j1 test_exec_argv_env`, and `git diff --check` passed. Cleanup waits until `/proc` shows no live members of the killed build/clean process group and re-sends SIGKILL while any remain. Review round 4 found the earlier signal-only cleanup insufficient; fixed. Review round 5 was unavailable after the in-provider reviewer returned HTTP 429; the subsequent final wait-loop adjustment and regression were checked locally but were not independently reviewed. Direct source audit and QEMU checks passed; no external disclosure was made and no commit or push.
 ## 2026-12-09: CI runner image
 
 - `.github/workflows/rust.yml` runs on `ubuntu-latest`, whose image no longer has the

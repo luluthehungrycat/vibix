@@ -1,0 +1,28 @@
+# VIBIX shell workflow integration
+
+Builds and tests the smallest end-to-end userspace path:
+VIBIX kernel → VIBIT (PID 1) → Rust VISH → external GVIBU commands.
+
+```sh
+make integration_test ACCEL=kvm   # or ACCEL=tcg
+# equivalent to:
+python3 integration/build.py
+python3 integration/acceptance.py --accel kvm
+```
+
+- `manifest.json` names the sibling repos (`../vibit`, `../vish`, `../gvibu`), the
+  build command and output of each artifact, and where it goes in the initramfs.
+- `build.py` builds each artifact in its own repo, writes a deterministic USTAR
+  initramfs, builds the kernel in a synced copy under `out/kernel-src` (the
+  tracked `userspace/initramfs.tar` is never touched), and records commits,
+  branches, dirty/untracked paths, tool versions and SHA-256 sums in
+  `out/build-record.json`.
+- `acceptance.py` boots `out/vibix.elf` in QEMU (`/usr/bin/qemu-system-x86_64`
+  by default; pass `--qemu` to override) and drives the shell over a serial
+  socket. It passes only on guest serial evidence — kernel
+  `VIBIX: PID n exited with code c` lines and VIBIT reap/respawn/poweroff lines —
+  and fails on timeout, EOF, panic, exception, or an unexpected QEMU exit. The
+  run ends with `poweroff` through VIBIT and QEMU exiting by itself. The serial
+  log and step timings go to `out/serial-<accel>.log`.
+
+`out/` is ignored by git.

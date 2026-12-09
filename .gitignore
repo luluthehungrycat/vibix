@@ -7,9 +7,11 @@
 /userspace/vibit.bin
 
 # VIBIT integration staging outputs (generated, never committed)
+/integration/out/
 
 # Rust / Cargo
 kernel_rust/target/
+**/target/
 
 # QEMU debug log
 qemu.log

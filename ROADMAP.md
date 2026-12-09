@@ -58,10 +58,27 @@ alarm, syslog, times, uname, uptime
   out-of-range, closed, and stale descriptors with documented VIBIX results; `dup2` validates
   its source before same-fd no-op handling and DEBUG builds assert fd/OFT invariants.
 
+### Userspace workflow: VIBIX → VIBIT → VISH → external GVIBU command
+- `integration/manifest.json` + `integration/build.py` build VIBIT (flat), Rust VISH (ELF) and the
+  GVIBU multicall ELF from their own repos, write a deterministic initramfs, build the kernel in a
+  synced copy, and record commits, dirty state, tool versions and SHA-256 sums in
+  `integration/out/build-record.json`.
+- `integration/acceptance.py --accel kvm|tcg` boots the image and drives the real shell over serial:
+  3 s idle, external `true`/`false`/`echo`/`printenv` with exact output, quoted arguments and exit
+  codes, `export` + environment inheritance, `command not found` (127), clear rejection of
+  pipelines/redirections with nothing run, 100 launch/wait cycles (PIDs > 99), `exit` and Ctrl-C
+  (status 130) with VIBIT respawn, and `poweroff` through VIBIT with QEMU exiting by itself.
+  Evidence is guest serial only (`VIBIX: PID n exited with code c`, VIBIT reap lines).
+- Shell-requested shutdown uses an exit-status protocol (250 = poweroff, 251 = reboot) because
+  forked processes do not share memory; see SYSCALL.md "Process startup and lifecycle contract".
+- `reboot` reports `did not take effect` instead of falling through silently; Ctrl-C no longer
+  leaves a stale newline for the next tty reader.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
 - VIBIT/vish integration — external VIBIT init launches the NASM vish shell; bounded shell handoff and continuation checks pass
+- `python3 integration/acceptance.py --accel kvm|tcg` — full VIBIT → Rust VISH → GVIBU workflow (see above)
 - `make test_tty_sigint` — deterministic no-reader, stale-reader, non-blocked-owner, and
   blocked-owner Ctrl-C cases pass without panic or exception
 - `make test_vibit_rust` — readiness-aware KVM/TCG retries, Rust ELF `OK`, no exception,
@@ -72,6 +89,22 @@ alarm, syslog, times, uname, uptime
   shell respawn, and a subsequent completion marker.
 - `make test_elf_rollback` — DEBUG truncation, PMM exhaustion, metadata exhaustion, rollback,
   reuse, and no-panic/no-exception cases pass.
+
+---
+
+## 🧭 Userspace milestones (in order)
+
+1. **Pipelines and redirection** — VISH `a | b`, `>`, `<` on top of the existing `pipe`/`dup2`
+   syscalls; extend the acceptance test (today these are rejected with "nothing was run").
+2. **Writable in-memory files** — a tmpfs-style writable VFS layer so redirection has a target.
+3. **Minimal editor** — line or screen editor using raw tty mode.
+4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
+5. **Terminal MVP** — single-echo line discipline, job control basics, `PATH` utilities.
+6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
+
+Known gaps carried into milestone 1: the tty and VISH both echo input (double echo), `reboot` is
+not restricted to PID 1, GVIBU `printenv MISSING` prints an empty line with status 0, and the
+legacy `INIT=vibit` Makefile path still points at `../gvibu-ai-lab`.
 
 ---
 
@@ -158,4 +191,4 @@ alarm, syslog, times, uname, uptime
 
 ---
 
-*Last updated: 2026-08-11*
+*Last updated: 2026-12-07*

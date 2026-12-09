@@ -62,17 +62,12 @@ const MAP_FAILED: u64 = u64::MAX;
 fn sys_exit(code: u64, _: u64, _: u64, _: u64) -> u64 {
     let pid = current_pid();
     let mut serial = SerialPort::new();
-    serial.writestrs(&["VIBIX: PID "]);
-    // Write PID in decimal (at most 2 digits)
-    let p = pid;
-    if p >= 10 { serial.putchar((b'0' + (p / 10) as u8) as char); }
-    serial.putchar((b'0' + (p % 10) as u8) as char);
-    serial.writestrs(&[" exited with code "]);
-    // Write exit code in decimal
-    let c = code;
-    if c >= 10 { serial.putchar((b'0' + ((c / 10) % 10) as u8) as char); }
-    serial.putchar((b'0' + (c % 10) as u8) as char);
-    serial.putchar('\n');
+    // Lifecycle evidence for harnesses: full decimal PID and status. PIDs grow
+    // monotonically, so long sessions pass 99 quickly.
+    {
+        use core::fmt::Write;
+        let _ = write!(serial, "VIBIX: PID {} exited with code {}\n", pid, code);
+    }
 
     process::mark_zombie(pid, code);
 
@@ -195,18 +190,41 @@ fn sys_reboot(magic: u64, magic2: u64, cmd: u64, _: u64) -> u64 {
     if magic != 0xfee1dead || magic2 != 0x28121969 {
         return u64::MAX;
     }
+    let mut serial = SerialPort::new();
     match cmd {
         0xcdef0123 => {
-            // LINUX_REBOOT_CMD_RESTART
-            outw(0x604, 0x2000);
-            0
+            // LINUX_REBOOT_CMD_RESTART: pulse the CPU reset line through the
+            // 8042 keyboard controller.
+            { use core::fmt::Write; let _ = write!(serial, "VIBIX: restart requested by PID {}\n", current_pid()); }
+            unsafe { core::arch::asm!("outb %al, %dx", in("al") 0xFEu8, in("dx") 0x64u16, options(att_syntax)) }
+            wait_for_machine_stop();
+            serial.writestrs(&["VIBIX: restart did not take effect\n"]);
+            u64::MAX
         }
         0x4321fedc => {
-            // LINUX_REBOOT_CMD_POWER_OFF
+            // LINUX_REBOOT_CMD_POWER_OFF: QEMU PIIX4 ACPI PM1a control port.
+            { use core::fmt::Write; let _ = write!(serial, "VIBIX: power off requested by PID {}\n", current_pid()); }
             outw(0x604, 0x2000);
-            0
+            wait_for_machine_stop();
+            serial.writestrs(&["VIBIX: power off did not take effect\n"]);
+            u64::MAX
         }
         _ => u64::MAX,
+    }
+}
+
+/// Give a power-off or reset request time to take effect before reporting
+/// failure. The hypervisor or chipset acts asynchronously, so returning to
+/// user space immediately would let init print a bogus failure (or respawn
+/// the shell) while the machine is already going down. Bounded by about one
+/// second of PIT ticks, and by an iteration cap in case the timer is stopped.
+fn wait_for_machine_stop() {
+    let start = crate::pit::get_ticks();
+    for _ in 0..200_000_000u64 {
+        if crate::pit::get_ticks().wrapping_sub(start) >= 100 {
+            break;
+        }
+        core::hint::spin_loop();
     }
 }
 

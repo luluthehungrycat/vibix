@@ -2,7 +2,7 @@
 
 **Version:** 2.0  
 **Status:** Stable  
-**Last updated:** 2026-08-11
+**Last updated:** 2026-12-07
 
 This document defines the VIBIX system call interface — the contract between
 user-mode programs and the kernel.  Any program targeting VIBIX must follow
@@ -17,6 +17,7 @@ these conventions.
 - [Return Values and Errors](#return-values-and-errors)
 - [Executable Format](#executable-format)
 - [Process Model](#process-model)
+  - [Process startup and lifecycle contract](#process-startup-and-lifecycle-contract)
 - [Memory Layout](#memory-layout)
 - [Syscall Reference](#syscall-reference)
   - [0 — exit](#0--exit)
@@ -212,6 +213,61 @@ VIBIX supports **multi-process preemptive multitasking** with:
 - **`waitpid()`** blocks the parent until a child exits, then reaps the zombie.
 - **`exit()`** marks the process as Zombie, wakes the parent if blocked, and
   triggers a reschedule.
+
+### Process startup and lifecycle contract
+
+This is the one contract VIBIT, VISH (Rust and NASM) and GVIBU programs rely
+on. It is exercised end to end by `integration/acceptance.py`.
+
+**Entry registers and stack (after a successful `exec`):**
+
+| Item  | Value |
+|-------|-------|
+| `rdi` | `argc` |
+| `rsi` | `argv` — pointer to `argc` string pointers followed by NULL |
+| `rdx` | `envp` — pointer to `NAME=value` string pointers followed by NULL |
+| `rsp` | 16-byte aligned; points at `argc`, followed by the argv and envp arrays |
+
+Vectors and strings are copied into the new image's stack and live as long as
+the image. NULL input vectors become empty (non-NULL) arrays. Limits: 32
+entries per vector, 2048 bytes of strings in total. The same contract holds for
+flat binaries and ELF64. PID 1 is launched by the kernel, not by `exec`, and
+keeps its separate `rdi` command-selector convention.
+
+**Clobbers:** every syscall clobbers every GPR except `rax` (result), `rcx`,
+and `r11` are saved by the kernel. A syscall that blocks (`read` on the tty,
+`waitpid`, `nanosleep`) resumes with the other GPRs cleared, so wrappers must
+save callee-saved registers (`rbx`, `rbp`, `r12`–`r15`) themselves.
+
+**Errors:** `exec` returns a negative errno and leaves the caller's image
+untouched: `-2` (ENOENT, path not found), `-14` (EFAULT, bad pointer), `-7`
+(E2BIG, vector limits). Shells map ENOENT for every `PATH` candidate to exit
+status 127 (`name: command not found`) and any other exec failure to 126.
+
+**File descriptors:** `fork` shares the parent's open files (refcounted, shared
+offsets). `exec` closes fds ≥ 3; fds 0–2 (the tty) are inherited.
+
+**Waiting:** `waitpid` stores the raw exit code in a u64 and returns 0 after a
+blocking wait, so callers loop (see [10 — waitpid](#10--waitpid)). A shell waits
+for the exact PID it forked and reports that child's code as its `$?`.
+
+**Signals from the tty:** Ctrl-C while a process is blocked reading the tty
+sends SIGINT to that reader, discards pending terminal input, and wakes the
+reader without queuing data. With the default action the reader exits with
+status 130. With no blocked reader, Ctrl-C queues a newline instead.
+
+**Lifecycle serial lines (kernel):** `VIBIX: PID <pid> exited with code
+<code>` on every `exit`, plus the `reboot` markers above. Test harnesses use
+these lines and VIBIT's own lines as evidence; they never print success markers
+from the host.
+
+**Shell-requested shutdown (exit-status protocol):** processes do not share
+memory after `fork`, so the shell cannot set a flag that PID 1 reads. Instead
+the shell's `poweroff` / `reboot` builtins **exit** with status 250 / 251.
+VIBIT reaps the shell, prints `VIBIT: reaped child <pid> status <code>`, and for
+250/251 calls `reboot(POWER_OFF)` / `reboot(RESTART)`. Any other status makes
+VIBIT respawn the shell (`VIBIT: respawning shell...`). If the reboot call
+returns, VIBIT prints `VIBIT: shutdown request failed` and respawns the shell.
 
 ---
 
@@ -436,19 +492,34 @@ struct utsname {
 int reboot(int magic, int magic2, int cmd);
 ```
 
-**Description:** Reboots or powers off the system via QEMU ISA port 0x604.
+**Description:** Restarts or powers off the machine.
 Requires `magic == 0xfee1dead` and `magic2 == 0x28121969`.
 
 Supported commands:
-- `0xcdef0123` (LINUX_REBOOT_CMD_RESTART): Reboot via 0x604 port.
-- `0x4321fedc` (LINUX_REBOOT_CMD_POWER_OFF): Power off via 0x604 port.
+- `0xcdef0123` (LINUX_REBOOT_CMD_RESTART): prints
+  `VIBIX: restart requested by PID <pid>` and pulses the CPU reset line through
+  the 8042 controller (`outb 0xFE` to port 0x64).
+- `0x4321fedc` (LINUX_REBOOT_CMD_POWER_OFF): prints
+  `VIBIX: power off requested by PID <pid>` and writes `0x2000` to the
+  QEMU/Bochs ACPI PM1a control port (`outw` to 0x604).
+
+After the hardware request the kernel spins for about one second (100 PIT
+ticks). If the machine is still running it prints
+`VIBIX: restart did not take effect` / `VIBIX: power off did not take effect`
+and returns `u64::MAX`, so the caller can report the failure. Under QEMU
+`-no-reboot`, a restart makes QEMU exit instead of rebooting.
+
+Any process may call `reboot` today; restricting it to PID 1 is open work. By
+convention only VIBIT (PID 1) calls it, on behalf of the shell (see
+[Process startup and lifecycle contract](#process-startup-and-lifecycle-contract)).
 
 **Arguments:**
 - `rdi` = `magic`: Must be `0xfee1dead`.
 - `rsi` = `magic2`: Must be `0x28121969`.
 - `rdx` = `cmd`: Command constant.
 
-**Return:** 0 on success, `u64::MAX` on invalid magic/command.
+**Return:** Does not return when the request takes effect. `u64::MAX` on
+invalid magic/command or when the machine did not stop.
 
 ---
 
@@ -464,9 +535,14 @@ parent), and shares the parent's open file descriptors (OFT refcounts
 incremented). The child's return value from `fork()` is 0; the parent receives
 the child's PID.
 
+**Address space:** the child gets its own PML4. Every present user page is
+copied eagerly into a fresh frame during `fork()` (no copy-on-write), so parent
+and child do **not** share user memory afterwards. A store in one process is
+never visible to the other; use exit status and `waitpid` (or a pipe) to
+communicate.
+
 **Limitations (MVP):**
-- No copy-on-write — the child shares the parent's address space (single page
-  table).
+- No copy-on-write — fork cost grows with the parent's mapped user pages.
 - No process group or session support.
 - File descriptors are shared (same offset — correct Unix semantics).
 
@@ -496,8 +572,21 @@ from the VFS path. Supports both ELF64 executables and flat binaries.
 
 **Arguments:**
 - `rdi` = `path`: Pointer to path string (e.g. "/sbin/init").
-- `rsi` = `argv`: Array of argument strings (currently ignored).
-- `rdx` = `envp`: Array of environment strings (currently ignored).
+- `rsi` = `argv`: Null-terminated array of argument string pointers.
+- `rdx` = `envp`: Null-terminated array of environment string pointers.
+
+On successful `exec`, the replacement image begins with `rdi = argc`, `rsi =
+argv`, and `rdx = envp`. Both vector arrays and their NUL-terminated strings
+are copied into the new image's user stack; they remain valid for the lifetime
+of that image. The stack begins with the matching word layout
+`argc, argv[0..argc], NULL, envp[0..], NULL`, followed by the strings, and
+`rsp` is 16-byte aligned. Flat and ELF images use this same entry contract.
+NULL input vectors are accepted as empty vectors and become non-NULL arrays
+containing only a NULL pointer. At most 32 entries per vector and 2048 total
+bytes of argument and environment strings (including terminators) are accepted;
+larger inputs fail with `E2BIG`. Unmapped or out-of-range user pointers fail
+with `EFAULT`. The initial PID 1 launch keeps its separate `rdi` command
+selector convention; this `argc/argv/envp` register contract applies to exec.
 
 **Return:** 0 on success, negative errno on error (process image is not replaced
 on error).
@@ -522,10 +611,17 @@ supports waiting for termination.
 
 **Arguments:**
 - `rdi` = `pid`: Specific child PID, or -1 for any child.
-- `rsi` = `wstatus`: Pointer to store exit code (can be 0 to ignore).
-- `rdx` = `flags`: Wait options (currently ignored; blocking is the only mode).
+- `rsi` = `wstatus`: Pointer to a **u64** that receives the child's exit code
+  (can be 0 to ignore). The value is the raw code passed to `exit` (or
+  `128 + signo` for a signal-terminated child, e.g. 130 after SIGINT); it is
+  **not** POSIX `WEXITSTATUS`-encoded.
+- `rdx` = `flags`: `WNOHANG` (1) returns 0 immediately when the child is still
+  running; all other bits are ignored and the call blocks.
 
-**Return:** Child PID on success, or `u64::MAX` on error / no matching child.
+**Return:** Child PID when a zombie was reaped; **0** when the call blocked and
+was woken (the caller must call `waitpid` again to collect the child); or
+`u64::MAX` (-1) when there is no matching child. Callers therefore loop until
+they get a positive PID or -1.
 
 ---
 
