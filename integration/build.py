@@ -11,7 +11,18 @@ Steps:
   5. Write integration/out/build-record.json with SHAs, formats,
      destinations, build commands and sha256 checksums.
 
-Usage: python3 integration/build.py [--out DIR]
+Usage: python3 integration/build.py [--out DIR] [--pinned]
+
+Developer mode (default) builds the sibling checkouts as found in ../vibit,
+../vish and ../gvibu and records their state, dirty or not.
+
+--pinned builds a release candidate from exact revisions only: the commits in
+integration/pins.json for VIBIT, VISH and GVIBU, and this repository's HEAD,
+which must be clean. Every repository is exported with `git archive` into
+out/src/<repo> and built there from scratch, so no working-tree edit or stale
+build output can reach the image. This is the developer integration target;
+image release ownership stays with the separate integration owner (GVIBU
+ROADMAP "Ownership decision").
 """
 
 import argparse
@@ -124,17 +135,64 @@ def sync_kernel_tree(destination: Path):
             path.unlink()
 
 
+def export(repo: Path, commit: str, destination: Path):
+    """Fresh copy of `commit` (tracked files only) at `destination`."""
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    archive = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit],
+                             check=True, stdout=subprocess.PIPE).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(destination, filter="tar")
+
+
+def pinned_sources(manifest, checkouts, out: Path):
+    """Export every repository at its pinned commit; return (paths, states)."""
+    pins = json.loads((HERE / "pins.json").read_text())["pins"]
+    vibix_state = repo_state(VIBIX)
+    if vibix_state["dirty"] or vibix_state["untracked"]:
+        raise SystemExit("--pinned needs a clean vibix checkout (commit or stash first): "
+                         f"{vibix_state['dirty'] + vibix_state['untracked']}")
+    commits = {"vibix": vibix_state["commit"]}
+    for name in manifest["repos"]:
+        if name == "vibix":
+            continue
+        if name not in pins:
+            raise SystemExit(f"integration/pins.json has no pin for {name}")
+        resolved = subprocess.run(["git", "-C", str(checkouts[name]), "rev-parse", "--verify",
+                                   "--quiet", pins[name] + "^{commit}"],
+                                  stdout=subprocess.PIPE, text=True)
+        if resolved.returncode != 0:
+            raise SystemExit(f"pinned {name} commit {pins[name]} is not in {checkouts[name]} (git fetch?)")
+        commits[name] = resolved.stdout.strip()
+    paths, states = {}, {}
+    for name, commit in commits.items():
+        destination = out / "src" / name
+        export(checkouts[name], commit, destination)
+        paths[name] = destination
+        states[name] = {"path": str(destination), "commit": commit, "branch": "(pinned export)",
+                        "dirty": [], "untracked": [], "source": f"git archive {commit} from {checkouts[name]}"}
+    return paths, states
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=HERE / "out")
+    parser.add_argument("--pinned", action="store_true",
+                        help="build from integration/pins.json and a clean vibix HEAD via git archive")
     args = parser.parse_args()
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     manifest = json.loads((HERE / "manifest.json").read_text())
-    repos = {name: (VIBIX / rel).resolve() for name, rel in manifest["repos"].items()}
+    checkouts = {name: (VIBIX / rel).resolve() for name, rel in manifest["repos"].items()}
+    if args.pinned:
+        repos, states = pinned_sources(manifest, checkouts, out)
+    else:
+        repos, states = checkouts, {name: repo_state(path) for name, path in checkouts.items()}
     record = {
-        "schema": 1,
+        "schema": 2,
+        "mode": "pinned" if args.pinned else "developer (sibling checkouts as found)",
         "image": manifest["image"],
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "tools": {
@@ -142,7 +200,7 @@ def main() -> int:
             "cargo": tool_version(["cargo", "+stable", "--version"]),
             "rustc": tool_version(["rustc", "+stable", "--version"]),
         },
-        "repos": {name: repo_state(path) for name, path in repos.items()},
+        "repos": states,
         "artifacts": {},
         "initramfs": {},
         "kernel": {},
@@ -152,8 +210,9 @@ def main() -> int:
         artifact_bytes = {}
         for name, spec in manifest["artifacts"].items():
             repo = repos[spec["repo"]]
-            run(spec["build"], cwd=repo, log=log)
             output = repo / spec["output"]
+            output.parent.mkdir(parents=True, exist_ok=True)  # gitignored dirs are absent in exports
+            run(spec["build"], cwd=repo, log=log)
             data = output.read_bytes() if output.is_file() else b""
             if not data:
                 raise SystemExit(f"artifact {name} missing or empty: {output}")
@@ -173,7 +232,7 @@ def main() -> int:
         # from this repository and are recorded with their own checksums.
         data_files = []
         for item in manifest.get("files", []):
-            data = (VIBIX / item["source"]).read_bytes()
+            data = (repos["vibix"] / item["source"]).read_bytes()
             entries[item["path"]] = data
             data_files.append({"path": item["path"], "source": item["source"], "sha256": sha256(data)})
         archive = build_initramfs(entries)
@@ -190,8 +249,11 @@ def main() -> int:
             "files": data_files,
         }
 
-        tree = out / "kernel-src"
-        sync_kernel_tree(tree)
+        if args.pinned:
+            tree = repos["vibix"]  # fresh export of HEAD
+        else:
+            tree = out / "kernel-src"
+            sync_kernel_tree(tree)
         (tree / "userspace").mkdir(exist_ok=True)
         shutil.copyfile(out / "initramfs.tar", tree / "userspace" / "initramfs.tar")
         env = os.environ.copy()

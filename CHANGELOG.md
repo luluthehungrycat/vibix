@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-09 (night): pinned cross-repo build
+
+### Integration
+- `build.py --pinned` builds the commits named in `integration/pins.json` (vibit, vish,
+  gvibu) and a clean vibix HEAD. Each repo is exported with `git archive` into
+  `out/src/<repo>` and built there; the record (schema 2) says `"mode": "pinned"`. A dirty
+  vibix or an unfetched pin stops the build. Without `--pinned` the developer mode is
+  unchanged.
+- Artifact output directories are created before building, since gitignored directories
+  such as `integration/out/` do not exist in an export.
+- Verified: two pinned builds into different directories give byte-identical `vibix.elf`
+  (sha256 `028933f6…`) and `initramfs.tar` (`b3f851ff…`); the pinned kernel passes the
+  acceptance run under KVM and TCG.
+- README: clean-checkout instructions, required tools, and the ownership boundary (this is a
+  development image; release packaging stays with a separate owner).
+
 ## 2026-12-09 (evening): VBFS mount check; shell double-echo race
 
 ### Kernel
