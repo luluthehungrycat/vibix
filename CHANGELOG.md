@@ -59,6 +59,12 @@
 - **`test_kernel.py`, `Makefile`**: Snapshot the existing initramfs before cleanup, protect setup with `try/finally`, compare complete NUL-terminated argv/env strings, and run the kernel build in an owned process group. Cleanup now terminates the group before archive restoration, including timeout paths.
 - **Validation**: `make -j1 DEBUG=1 test_elf_rollback` passed with the final rollback, input-vector, flat/ELF stack-vector, and no panic/exception markers. `make clean && make -j1 test` passed, including anti-cheat and the ordinary QEMU kernel/userspace suite. `make -j1 test_exec_argv_env` passed under QEMU TCG: invalid argv returned `-EFAULT` without replacing the caller, then successful flat exec received the expected RDI/RSI/RDX, stack vectors, and argument/environment strings; the original initramfs archive was restored byte-for-byte. The scheduled synthetic-frame path is source-checked but was not forced by runtime exec, and ELF entry-register delivery and GVIBU command output/status remain unverified. The prior disposable VIBIT boot-readiness probe passed; its aggregate `make test_vibit` was blocked at Python TCP socket creation (`PermissionError`). Independent review rounds found and closed one scheduler-frame issue; the latest review found no findings. No commit or push.
 - **Follow-up validation**: `python3 -m py_compile test_kernel.py`, the persistent slow-descendant cleanup regression, `make -j1 test_exec_argv_env`, and `git diff --check` passed. Cleanup waits until `/proc` shows no live members of the killed build/clean process group and re-sends SIGKILL while any remain. Review round 4 found the earlier signal-only cleanup insufficient; fixed. Review round 5 was unavailable after the in-provider reviewer returned HTTP 429; the subsequent final wait-loop adjustment and regression were checked locally but were not independently reviewed. Direct source audit and QEMU checks passed; no external disclosure was made and no commit or push.
+## 2026-12-09: CI runner image
+
+- `.github/workflows/rust.yml` runs on `ubuntu-latest`, whose image no longer has the
+  `qemu-kvm` package; `apt-get install` failed with "no installation candidate" before any
+  build step. The job installs `qemu-system-x86` alone (it provides the KVM-capable
+  `qemu-system-x86_64`). `ci.yml` pins `ubuntu-24.04` and is unchanged.
 
 ## 2026-10-19
 
