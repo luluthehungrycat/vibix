@@ -7,10 +7,10 @@ The last section is the next action. Nothing here is merged unless marked.
 
 | repo  | default branch | stack head used by acceptance | open PRs (draft) |
 |-------|----------------|-------------------------------|------------------|
-| vibix | main f3c5674   | `claude/mvp-rc` (this file)   | #16–#22, #23 (this) |
+| vibix | main f3c5674   | `claude/vbfs-rename` b00da4c+ (this file) | #16–#24 |
 | vibit | main 823efe3   | fefff506 `claude/untrack-build-outputs` | #4, #5 |
 | vish  | main 9ccad85   | b2522ea2 `claude/prompt-after-raw` | #2–#6 |
-| gvibu | main 6eb084f   | e4f8a419 `claude/edit`         | #7–#11 |
+| gvibu | main 6eb084f   | 2d367af8 `claude/mv`           | #7–#12 |
 
 Merge order: each repo's PRs in number order; vibix #N needs the sibling PRs listed in
 its body merged (or at least fetched) first. #15 (roadmap) is independent and merges
@@ -21,9 +21,9 @@ cleanly with the stack.
 | # | gate | state | evidence |
 |---|------|-------|----------|
 | 1 | pinned reproducible build | PASS (unmerged) | `build.py --pinned`: two builds byte-identical (`vibix.elf` 028933f6…, `initramfs.tar` b3f851ff…); pinned kernel passes KVM and TCG acceptance |
-| 2 | VBFS rename/move, open-unlink, errors | partial | create/write/read/unlink/mkdir/rmdir, persistence over 3 boots, mount check with 3 damaged images. Missing: rename, ENOSPC test, open-unlink test |
+| 2 | VBFS rename/move, open-unlink, errors | PASS (unmerged) | rename (35) + `mv` in tmpfs and VBFS: collisions, directories, invalid moves, EXDEV, persistence over reboot; interrupted-rename image repaired (4 damaged images; negative control fails without the repair); open-unlink probe (`holdopen`; control: free-at-unlink → kernel #GP); full 64-block disk to ENOSPC, partial file exact, recovery, reboot; `echo` write errors fixed; pinned KVM+TCG PASS, 329 commands. Crash-consistency limits documented (ordering, no journal) |
 | 3 | terminal/process lifecycle | partial | Ctrl-C to tty reader, fault kill + respawn, reap accounting, heap drift check. Missing: process-group Ctrl-C for pipelines, PATH, quoting tests, job control decision |
-| 4 | native commands | partial | gvibu: true false echo printenv cat wc head yes rm ls mkdir rmdir edit. Missing: mv cp pwd/env grep tail ps |
+| 4 | native commands | partial | gvibu: true false echo printenv cat wc head yes rm ls mkdir rmdir mv edit. Missing: cp pwd/env grep tail ps |
 | 5 | RC acceptance | not started | — |
 
 ## Commands
@@ -40,6 +40,13 @@ None. Tool versions are recorded, not pinned; cargo needs a warm offline cache.
 
 ## Next action
 
-Gate 2: `rename` syscall in the kernel (tmpfs and VBFS, same-filesystem only, EXDEV
-otherwise), `mv` in gvibu, acceptance cases for collisions, directories, invalid moves,
-persistence over reboot; then ENOSPC and open-unlink tests.
+Gate 3: process-group Ctrl-C for pipelines (today SIGINT reaches only the blocked tty
+reader), then PATH/quoting tests and the job-control decision.
+
+Performance: a 4 KiB VBFS write costs ~0.1 s under KVM vs much less under TCG (not yet
+investigated).
+
+Known limits: the kernel suites pass (`make test` … `test_vibit_rust`, all rc 0;
+`test_tty_sigint` passes its six cases while its probe transcript times out at 30 s).
+A crafted image can hold a directory cycle that is unreachable from the root; it is kept
+as leaked space, never traversed.

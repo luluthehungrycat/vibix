@@ -1,6 +1,6 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.6  
+**Version:** 2.7  
 **Status:** Stable  
 **Last updated:** 2026-12-09
 
@@ -133,9 +133,10 @@ syscall             ; ⟶ rax = bytes written
 | 32 | `mkdir`    | `int mkdir(const char *path, int mode)`                       | ✅     |
 | 33 | `rmdir`    | `int rmdir(const char *path)`                                 | ✅     |
 | 34 | `ioctl`    | `int ioctl(int fd, unsigned long request, void *arg)`         | ✅ TTY |
+| 35 | `rename`   | `int rename(const char *old, const char *new)`                | ✅     |
 
 Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
-documented here; 35–63 are reserved for future expansion.
+documented here; 36–63 are reserved for future expansion.
 
 ---
 
@@ -163,6 +164,7 @@ indicates an error, and `errno` contains the specific error code.
 | 14   | `EFAULT`        | Bad address                          |
 | 16   | `EBUSY`         | Busy (mount point, root)             |
 | 17   | `EEXIST`        | File exists                          |
+| 18   | `EXDEV`         | Cross-device link (rename between file systems) |
 | 19   | `ENODEV`        | No such device                      |
 | 20   | `ENOTDIR`       | Not a directory                      |
 | 21   | `EISDIR`        | Is a directory                       |
@@ -779,20 +781,26 @@ superblock; the boot log says `VIBIX: /data: VBFS on ata0, <n> blocks of
 4096 bytes, <f> free, <i> inodes free` or `VIBIX: /data: not mounted: <why>`.
 `integration/vbfs.py mkfs IMAGE` formats an image; the format is specified in
 `kernel_rust/src/vfs/diskfs.rs`. Files and directories behave as in tmpfs
-(create, append, truncate, unlink while open, mkdir, rmdir), with these limits:
+(create, append, truncate, unlink while open, mkdir, rmdir, rename), with these limits:
 126 files and directories, names of at most 27 bytes (`-ENAMETOOLONG`),
 4 243 456 bytes per file (`-EFBIG`), the disk size (`-ENOSPC`). Writes are
 write-through: when a call that changed `/data` returns, its data and
 metadata are on the disk and the drive cache is flushed. A directory keeps
 its blocks when entries are removed. There is no journal: a power loss
-during a call can lose that call's data or leak blocks. Mounting checks the
-disk first: an image in which two files share a block, an inode has two
-names, or a pointer leaves the data area is not mounted (`VIBIX: /data: not
+during a call can lose that call's data or leak blocks; a rename is ordered
+so that the moved file keeps at least one of its two names (see rename).
+Mounting checks the disk first: an image in which two files share a block
+or a pointer leaves the data area is not mounted (`VIBIX: /data: not
 mounted: inconsistent: ...`), since using it would mix data between files.
 What a power loss can leave is repaired (a used block marked free is marked
-used, an entry naming a freed inode is removed) or kept (orphan inodes,
-leaked blocks), and reported in
-`VIBIX: /data: check repaired <m> block marks and <e> stale entries; <o> orphan inodes, <l> leaked blocks kept`.
+used, an entry naming a freed inode is removed, the second name of an inode
+left by an interrupted rename is removed) or kept (orphan inodes, leaked
+blocks), and reported in
+`VIBIX: /data: check repaired <m> block marks, <e> stale entries and <d> second names; <o> orphan inodes, <l> leaked blocks kept`.
+When the disk is full, a write stores what fits and returns that count; the
+next write returns `-ENOSPC`. Every write call ends with a drive cache flush,
+so writes are slow under KVM (about 0.1 s per 4 KiB call in the acceptance VM;
+the same calls are over ten times faster under TCG).
 
 **Arguments:**
 - `rdi` = `path`: Path string; a relative path is resolved against the
@@ -1130,10 +1138,43 @@ unknown request), `-EFAULT` (bad `arg`).
 
 ---
 
+### 35 — rename
+
+```c
+int rename(const char *old, const char *new);
+```
+
+**Description:** Gives the file or directory `old` the name `new` on the same
+file system (tmpfs or VBFS). If `new` exists it is replaced: a file by a file,
+an empty directory by a directory; a replaced file that is still open keeps
+its data until the last close. Renaming a path to itself does nothing. A
+directory moves with its contents.
+
+On VBFS the change is on the disk when the call returns. A rename within one
+directory rewrites the entry's name in one sector. Any other rename writes the
+new name first and clears the old one second, then frees a replaced file; a
+power loss in between leaves the file with both names (the mount check keeps
+the first one found and removes the other) or the replaced file as an orphan
+inode (kept and reported). The file's data is never lost by a rename.
+
+**Return:** 0, or negative errno:
+- `-ENOENT`: `old`, or the parent directory of `new`, does not exist.
+- `-EXDEV`: `old` and `new` are on different file systems (`/tmp` and `/data`).
+- `-EROFS`: `old` is on a read-only file system.
+- `-EBUSY`: `old` or `new` is `/` or a mount point (`/tmp`, `/data`, `/dev`).
+- `-EINVAL`: a directory would move into its own subtree.
+- `-EISDIR`: `new` is a directory and `old` is not.
+- `-ENOTDIR`: `old` is a directory and `new` is not, or a parent is not a directory.
+- `-ENOTEMPTY`: `new` is a directory that is not empty.
+- `-ENAMETOOLONG`, `-ENOSPC` (VBFS: no block to grow the target directory), `-EIO`.
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-09 | 2.7     | rename (35), EXDEV; VBFS mount check removes a second name left by an interrupted rename instead of refusing the disk |
 | 2026-12-09 | 2.6     | Persistent VBFS at /data on the ATA disk (open/unlink/mkdir/rmdir; EIO); a CPU exception in ring 3 terminates only that process (status 128 + signal) |
 | 2026-12-08 | 2.5     | ioctl (34): TIOCGWINSZ and TCGETS/TCSETS* on the terminal; memory layout corrected (flat stack after the image, brk from 0x5000000) |
 | 2026-12-08 | 2.4     | tcsetattr applies ICANON/ECHO/ISIG (raw mode); tcgetattr reports them; tcgetattr/tcsetattr errors are negative |

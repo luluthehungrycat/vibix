@@ -295,13 +295,13 @@ def boot(guest: Guest):
     guest.settle(0.3)
 
 
-def expect_mount(guest: Guest, free_blocks: int, free_inodes: int):
+def expect_mount(guest: Guest, free_blocks: int, free_inodes: int, total: int = DISK_MIB * 256):
     """The kernel's /data mount line must report these free counts."""
     m = MOUNT_LINE.search(guest.text)
     expect(m is not None, "no '/data: VBFS on ata0' mount line in the boot output")
     counts = tuple(int(g) for g in m.groups())
-    expect(counts == (DISK_MIB * 256, free_blocks, free_inodes),
-           f"/data mount line: expected {DISK_MIB * 256} blocks, {free_blocks} free, "
+    expect(counts == (total, free_blocks, free_inodes),
+           f"/data mount line: expected {total} blocks, {free_blocks} free, "
            f"{free_inodes} inodes free; got {m.group(0)!r}")
 
 
@@ -458,8 +458,8 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "printenv",
-                                      "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "holdopen", "ls", "mkdir", "mv",
+                                      "printenv", "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
     check_external(guest, "ls /etc/motd", ["/etc/motd"], 0, seen)
@@ -479,7 +479,28 @@ def scenario(guest: Guest, log):
     expect(out == [] and exits == [], f"cd /: {out!r} {exits!r}")
     check_external(guest, "rmdir /tmp/d", ["rmdir: /tmp/d: Directory not empty"], 1, seen)
     check_external(guest, "rm /tmp/d", ["rm: /tmp/d: Is a directory"], 1, seen)
-    check_external(guest, "rm /tmp/d/f /tmp/d/g", [], 0, seen)
+    step("rename in tmpfs: files, directories, replacement, errors")
+    check_external(guest, "mv /tmp/d/f /tmp/d/h", [], 0, seen)
+    check_external(guest, "ls /tmp/d", ["g", "h"], 0, seen)
+    check_external(guest, "mv -v /tmp/d/h /tmp/h", ["renamed '/tmp/d/h' -> '/tmp/h'"], 0, seen)
+    check_external(guest, "mv /tmp/h /tmp/d/g", [], 0, seen)
+    check_external(guest, "cat /tmp/d/g", ["x"], 0, seen)
+    check_external(guest, "ls -F /tmp", ["d/", "keep"], 0, seen)
+    check_external(guest, "mv -n /tmp/d/g /tmp/keep", [], 0, seen)
+    check_external(guest, "ls /tmp/d", ["g"], 0, seen)
+    check_external(guest, "mv /tmp/d /tmp/d/sub", ["mv: cannot move '/tmp/d' to '/tmp/d/sub': Invalid argument"], 1, seen)
+    check_external(guest, "mv /tmp/d /tmp/e", [], 0, seen)
+    check_external(guest, "cat /tmp/e/g", ["x"], 0, seen)
+    check_external(guest, "mv /tmp/e /tmp/keep", ["mv: cannot move '/tmp/e' to '/tmp/keep': Not a directory"], 1, seen)
+    check_external(guest, "mv /tmp/keep /tmp/e", ["mv: cannot move '/tmp/keep' to '/tmp/e': Is a directory"], 1, seen)
+    check_external(guest, "mv /tmp/e/g /data/g", ["mv: cannot move '/tmp/e/g' to '/data/g': Invalid cross-device link"], 1, seen)
+    check_external(guest, "mv /tmp/nope /tmp/x", ["mv: cannot move '/tmp/nope' to '/tmp/x': No such file or directory"], 1, seen)
+    check_external(guest, "mv /etc/motd /tmp/motd", ["mv: cannot move '/etc/motd' to '/tmp/motd': Read-only file system"], 1, seen)
+    check_external(guest, "mv /tmp /tmp/x", ["mv: cannot move '/tmp' to '/tmp/x': Device or resource busy"], 1, seen)
+    check_external(guest, "mv /tmp/e /tmp/d /tmp/f", ["mv: extra operand '/tmp/f'"], 1, seen)
+    check_external(guest, "mv /tmp/e", ["mv: missing operand"], 1, seen)
+    check_external(guest, "mv /tmp/e /tmp/d", [], 0, seen)
+    check_external(guest, "rm /tmp/d/g", [], 0, seen)
     check_external(guest, "rmdir /tmp/d", [], 0, seen)
     check_external(guest, "ls /tmp", ["keep"], 0, seen)
     after = guest.reaps[-1][1]
@@ -706,10 +727,10 @@ FRESH_FREE = DISK_MIB * 256 - 4   # superblock, bitmap, two inode-table blocks
 AFTER_BOOT1 = (FRESH_FREE - 20, 126 - 4)
 # Boot 2 removes /big, /docs/readme and /docs and rewrites /notes. The root
 # directory keeps its one data block (directories never shrink).
-AFTER_BOOT2 = (FRESH_FREE - 2, 126 - 1)
+AFTER_BOOT2 = (FRESH_FREE - 5, 126 - 5)
 HOST_TREE = {
     1: ["/big 60000", "/docs/", "/docs/readme 20", "/notes 23"],
-    2: ["/notes 9"],
+    2: ["/q/", "/z/", "/z/b/", "/z/b/f 6", "/z/notes 9"],
 }
 
 
@@ -759,22 +780,52 @@ def reboot_scenario(guest: Guest, log, phase: int):
         check_external(guest, "wc -c /data/big", ["  60000 /data/big"], 0, seen)
         check_external(guest, "head -n 2 /data/big", ["y", "y"], 0, seen)
         check_external(guest, "echo replaced > /data/notes", [], 0, seen)
-        check_external(guest, "rm /data/big", [], 0, seen)
-        check_external(guest, "rm /data/docs/readme", [], 0, seen)
+        # Open-unlink lifetime: holdopen opens, unlinks, then reads to the end.
+        check_pipeline(guest, "holdopen /data/big | wc -c", ["  60000"], [0, 0], seen)
+        check_external(guest, "holdopen /data/docs/readme", ["kept across reboots"], 0, seen)
+        check_external(guest, "ls /data/docs", [], 0, seen)
+        check_external(guest, "holdopen /data/big", ["holdopen: open failed"], 1, seen)
         check_external(guest, "rmdir /data/docs", [], 0, seen)
         check_external(guest, "ls -F /data", ["notes"], 0, seen)
+        step("boot 2: rename on VBFS: across directories, directories, replacement, errors")
+        check_external(guest, "mkdir /data/a", [], 0, seen)
+        check_external(guest, "mkdir /data/a/b", [], 0, seen)
+        check_external(guest, "echo old > /data/a/b/f", [], 0, seen)
+        check_external(guest, "mv /data/notes /data/a/notes", [], 0, seen)
+        check_external(guest, "mv /data/a /data/z", [], 0, seen)
+        check_external(guest, "ls -F /data/z", ["b/", "notes"], 0, seen)
+        check_external(guest, "mv /data/z /data/z/b/c", ["mv: cannot move '/data/z' to '/data/z/b/c': Invalid argument"], 1, seen)
+        check_external(guest, "mv /data/z/notes /tmp/notes",
+                       ["mv: cannot move '/data/z/notes' to '/tmp/notes': Invalid cross-device link"], 1, seen)
+        check_external(guest, "echo other > /data/o", [], 0, seen)
+        check_external(guest, "mv /data/o /data/z", ["mv: cannot move '/data/o' to '/data/z': Is a directory"], 1, seen)
+        check_external(guest, "mv /data/z/b /data/o", ["mv: cannot move '/data/z/b' to '/data/o': Not a directory"], 1, seen)
+        check_external(guest, "mv /data/o /data/z/b/f", [], 0, seen)
+        check_external(guest, "cat /data/z/b/f", ["other"], 0, seen)
+        check_external(guest, "mkdir /data/e", [], 0, seen)
+        check_external(guest, "mv /data/e /data/z/b", ["mv: cannot move '/data/e' to '/data/z/b': Directory not empty"], 1, seen)
+        check_external(guest, "mv /data/e /data/y", [], 0, seen)
+        check_external(guest, "mkdir /data/q", [], 0, seen)
+        check_external(guest, "mv /data/y /data/q", [], 0, seen)
+        check_external(guest, "mv /data /data/x", ["mv: cannot move '/data' to '/data/x': Device or resource busy"], 1, seen)
+        check_external(guest, "mv /data/q /data/abcdefghijklmnopqrstuvwxyz0123",
+                       ["mv: cannot move '/data/q' to '/data/abcdefghijklmnopqrstuvwxyz0123': File name too long"], 1, seen)
+        check_external(guest, "ls -F /data", ["q/", "z/"], 0, seen)
     else:
-        step("boot 3: boot 2's changes survived; every removed block and inode is free")
+        step("boot 3: boot 2's changes and renames survived; every removed block and inode is free")
         expect_mount(guest, *AFTER_BOOT2)
-        check_external(guest, "ls -F /data", ["notes"], 0, seen)
-        check_external(guest, "cat /data/notes", ["replaced"], 0, seen)
+        check_external(guest, "ls -F /data", ["q/", "z/"], 0, seen)
+        check_external(guest, "ls -F /data/z", ["b/", "notes"], 0, seen)
+        check_external(guest, "cat /data/z/notes", ["replaced"], 0, seen)
+        check_external(guest, "cat /data/z/b/f", ["other"], 0, seen)
+        check_external(guest, "ls /data/q", [], 0, seen)
     step(f"boot {phase}: poweroff through VIBIT")
     poweroff(guest, log, seen)
     return len(seen)
 
 
-CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks and (\d+) stale entries; "
-                        r"(\d+) orphan inodes, (\d+) leaked blocks kept")
+CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks, (\d+) stale entries and "
+                        r"(\d+) second names; (\d+) orphan inodes, (\d+) leaked blocks kept")
 
 
 def damage(src: Path, dst: Path, kind: str):
@@ -794,6 +845,14 @@ def damage(src: Path, dst: Path, kind: str):
     elif kind == "stale":     # /docs/readme's inode was freed, its entry kept
         data[inode_off(readme):inode_off(readme) + vbfs.INODE_SIZE] = bytes(vbfs.INODE_SIZE)
         clear_bit(readme_block)
+    elif kind == "twonames":  # `mv /data/notes /data/docs/notes` cut off after its first write
+        docs = img.lookup("/docs")
+        size = img.inode(docs)[1]
+        assert size + vbfs.DIRENT <= vbfs.BLOCK
+        entry = struct.pack("<I", notes) + b"notes".ljust(vbfs.DIRENT - 4, b"\0")
+        at = img.inode(docs)[2][0] * vbfs.BLOCK + size
+        data[at:at + vbfs.DIRENT] = entry
+        struct.pack_into("<I", data, inode_off(docs) + 4, size + vbfs.DIRENT)
     dst.write_bytes(data)
 
 
@@ -813,16 +872,69 @@ def damaged_scenario(guest: Guest, log, kind: str):
         m = CHECK_LINE.search(guest.text)
         expect(m is not None, f"damaged disk ({kind}): no check line")
         counts = tuple(int(g) for g in m.groups())
-        want = (1, 0, 0, 0) if kind == "unmarked" else (0, 1, 0, 0)
+        want = {"unmarked": (1, 0, 0, 0, 0), "stale": (0, 1, 0, 0, 0),
+                "twonames": (0, 0, 1, 0, 0)}[kind]
         expect(counts == want, f"damaged disk ({kind}): check reported {counts}, expected {want}")
         if kind == "unmarked":
             # The re-marked block stays /notes': a new file must not get it.
             check_external(guest, "echo new file > /data/new", [], 0, seen)
             check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
             check_external(guest, "cat /data/new", ["new file"], 0, seen)
-        else:
+        elif kind == "stale":
             check_external(guest, "ls /data/docs", [], 0, seen)
             check_external(guest, "rmdir /data/docs", [], 0, seen)
+        else:
+            # The root directory is scanned first: /notes stays, /docs/notes goes.
+            check_external(guest, "ls /data/docs", ["readme"], 0, seen)
+            check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+            check_external(guest, "rm /data/notes", [], 0, seen)
+    poweroff(guest, log, seen)
+    return len(seen)
+
+
+FULL_MIB = 0.25  # 64 blocks: 60 for data (each 4 KiB write is flushed: ~0.1 s under KVM)
+
+
+def full_scenario(guest: Guest, log, phase: int):
+    """A 1 MiB disk filled until ENOSPC (phase 1), then rebooted (phase 2)."""
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+    t0 = time.monotonic()
+    seen = set()
+    total = int(FULL_MIB * 256)
+    fresh = total - 4
+    boot(guest)
+    if phase == 1:
+        step("full disk: write until ENOSPC, the partial file stays consistent, recover")
+        expect_mount(guest, fresh, 126, total)
+        # Build a 128 KiB file in tmpfs by doubling a 64-byte line, then write
+        # it twice (256 KiB) to /data in cat's large writes. The 58 blocks
+        # left (60, minus the root directory's and the indirect block) hold
+        # 237568 bytes.
+        check_external(guest, "echo " + "x" * 63 + " > /tmp/f0", [], 0, seen)
+        for i in range(1, 12):
+            check_external(guest, f"cat /tmp/f{i - 1} /tmp/f{i - 1} > /tmp/f{i}", [], 0, seen)
+            check_external(guest, f"rm /tmp/f{i - 1}", [], 0, seen)
+        check_external(guest, "wc -c /tmp/f11", [" 131072 /tmp/f11"], 0, seen)
+        began = time.monotonic()
+        out, exits = guest.run("cat /tmp/f11 /tmp/f11 > /data/fill", timeout=60)
+        log(f"          fill: {time.monotonic() - began:.1f}s {out!r} {exits!r}")
+        expect(out == ["cat: /tmp/f11: No space left on device"], f"filling the disk: {out!r}")
+        expect([status for _, status in exits] == [1], f"fill status: {exits!r}")
+        seen.update(pid for pid, _ in exits)
+        check_external(guest, "wc -c /data/fill", [f" {(fresh - 2) * 4096} /data/fill"], 0, seen)
+        check_external(guest, "echo more > /data/more",
+                       ["echo: write error: No space left on device"], 1, seen)
+        check_external(guest, "mkdir /data/d", [], 0, seen)
+        check_external(guest, "rm /data/fill /data/more", [], 0, seen)
+        check_external(guest, "rmdir /data/d", [], 0, seen)
+        check_external(guest, "echo recovered > /data/ok", [], 0, seen)
+        check_external(guest, "cat /data/ok", ["recovered"], 0, seen)
+    else:
+        step("full disk: after the reboot every block of the removed file is free")
+        expect_mount(guest, fresh - 2, 125, total)
+        check_external(guest, "ls /data", ["ok"], 0, seen)
+        check_external(guest, "cat /data/ok", ["recovered"], 0, seen)
     poweroff(guest, log, seen)
     return len(seen)
 
@@ -885,7 +997,7 @@ def main() -> int:
                 host_view(disk, phase, log)
             if phase == 1:
                 # Damaged copies of boot 1's disk; boots 2 and 3 use the original.
-                for kind in ("shared", "unmarked", "stale"):
+                for kind in ("shared", "unmarked", "stale", "twonames"):
                     copy = disk.with_name(f"{disk.stem}-{kind}.img")
                     damage(disk, copy, kind)
                     guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=copy)
@@ -897,9 +1009,18 @@ def main() -> int:
                         host_check(copy, f"the {kind} repair boot", log)
             if phase == 3:
                 host_check(disk, "boot 3", log)
+        full = disk.with_name(f"{disk.stem}-full.img")
+        vbfs.mkfs(full, FULL_MIB)
+        for phase in (1, 2):
+            guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=full)
+            guests.append(guest)
+            guest.start()
+            launched += full_scenario(guest, log, phase)
+            guest.stop()
+            host_check(full, f"full-disk boot {phase}", log)
         verdict, code = "PASS", 0
-        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk "
-            f"and 3 boots of damaged copies")
+        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk, "
+            f"4 boots of damaged copies and 2 boots of a full disk")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
         if guests:

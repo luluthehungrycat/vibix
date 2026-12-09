@@ -89,14 +89,34 @@ python3 integration/acceptance.py --accel kvm  # or tcg
   `vbfs.py` and must see the same tree and free counts (a check that kernel
   and host tool agree on the format; the pass/fail evidence is the guest's),
   and `vbfs.py check` must find the image fully clean after every boot.
-- Damaged disks: three copies of boot 1's disk are damaged on purpose and
-  booted (`out/disk-<accel>-{shared,unmarked,stale}.img`). A block shared by
+- Damaged disks: four copies of boot 1's disk are damaged on purpose and
+  booted (`out/disk-<accel>-{shared,unmarked,stale,twonames}.img`). A block shared by
   two files must make the kernel refuse the mount (`/data` read-only); a used
   block marked free must be re-marked (a new file must not take it); an entry
-  naming a freed inode must be removed. The kernel's check line must report
+  naming a freed inode must be removed; a second name of `/notes` in `/docs`
+  (what an interrupted `mv` leaves) must be removed, keeping `/notes`. The
+  kernel's check line must report
   exactly that repair, and the repaired images must check clean on the host.
   Serial logs: `out/serial-<accel>.log` for boot 1, then `-run2.log` ...
-  `-run6.log` for the three damaged-disk boots and boots 2 and 3, in that order.
+  `-run7.log` for the four damaged-disk boots and boots 2 and 3, in that order.
+- Rename: `mv` (GVIBU, syscall 35) in tmpfs during boot 1 and on VBFS during
+  boot 2: across directories, directory moves with contents, replacement of a
+  file and of an empty directory, `-v`/`-n`, and the errors (into its own
+  subtree, across file systems, kind mismatch, not empty, read-only, mount
+  point, name too long, usage). Boot 3 must find the renamed tree.
+- Open-unlink lifetime: `/bin/holdopen PATH` (from `integration/holdopen.asm`)
+  opens a file, unlinks it, then reads it to the end. Boot 2 reads the
+  60000-byte `/data/big` (indirect block) through a pipe and `/data/docs/readme`
+  this way; the names are gone at once, the blocks are free by boot 3's
+  mount line. Negative control: freeing the inode at unlink crashes the kernel
+  (#GP) at the first `holdopen`.
+- Full disk: a separate 64-block image (`out/disk-<accel>-full.img`) is filled
+  with `cat` until `No space left on device`. The partial file keeps exactly the
+  237568 bytes that fit, `echo` into a new file reports the error with status 1,
+  removing the file frees every block, and a reboot's mount line and the host
+  check confirm it (`-run8.log`, `-run9.log`). Under KVM a 4 KiB write call
+  costs about 0.1 s (the same fill takes 4.4 s under KVM and 0.3 s under TCG,
+  so it is the KVM exit path for PIO and flush, not the guest), hence the small image.
 - `vbfs.py mkfs|ls|tree|cat|df IMAGE` is also the tool for looking at a disk
   by hand; `make run DISK=path/to/image` boots the kernel with one attached.
 

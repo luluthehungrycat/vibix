@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-09 (night, last): open-unlink and full-disk tests; echo write errors
+
+### Integration
+- `/bin/holdopen` probe (`integration/holdopen.asm`): open, unlink, read to the end. Boot 2
+  reads `/data/big` (through a pipe, 60000 bytes) and `/data/docs/readme` after their names
+  are gone. Negative control: freeing the inode at unlink makes the kernel take a #GP there.
+- Full-disk scenario on a 64-block image: `cat` until ENOSPC leaves exactly the 237568 bytes
+  that fit, `echo` into a new file fails with status 1, `mkdir` (no block) still works,
+  removal frees everything, and a second boot's mount line and the host check agree.
+  `vbfs.py mkfs` accepts fractional sizes. KVM: `PASS: 329 external commands`.
+- Measured: a 4 KiB write call costs about 0.1 s under KVM (1 MiB took 24.9 s); the 64-block
+  fill takes 4.4 s under KVM and 0.3 s under TCG, so the cost is KVM's handling of PIO and
+  the flush, not the guest. Recorded as a known performance limit, not yet investigated.
+- Probes keep live values on the stack: every register but rcx/r11 is clobbered by a
+  syscall. The first `holdopen` kept its descriptor in r13 and failed after a pipe write
+  blocked; `fault.asm` kept its exit status in r12 across a write (latent, now fixed).
+
+### GVIBU (branch `claude/mv`)
+- `echo` reported success after a failed write (`echo x > /data/f` on a full disk printed
+  nothing and exited 0). It now prints `echo: write error: <reason>` and exits 1.
+
+## 2026-12-09 (night, later): rename and mv
+
+### Kernel
+- `rename` (syscall 35) in tmpfs and VBFS: files and directories, across directories of one
+  file system, replacing a file or an empty directory of the same kind. Errors: EXDEV (new,
+  18) between `/tmp` and `/data`, EINVAL into its own subtree, EBUSY for `/` and mount points,
+  EISDIR/ENOTDIR on a kind mismatch, ENOTEMPTY, EROFS, ENOENT, ENAMETOOLONG.
+- VBFS write order: same-directory renames rewrite the name in one sector; other renames
+  write the new name, then clear the old one, then free a replaced inode. A power loss can
+  leave the inode with two names; the mount check now removes the second one (keeping the
+  first found) and reports it (`... and <d> second names; ...`) instead of refusing the disk.
+  No journal: this is ordering, not atomicity of the whole call.
+
+### GVIBU (branch `claude/mv`)
+- `mv [-i] [-f] [-n] [-v] [--] SOURCE DEST`, GVIBU host semantics (DEST is the new name).
+
+### Integration
+- `mv` in tmpfs (boot 1) and on VBFS (boot 2, persistence checked in boot 3), with every error
+  above; a fourth damaged image carries an interrupted rename. KVM and TCG: `PASS: 292 external
+  commands over 3 boots of one disk and 4 boots of damaged copies`. Negative control: with the
+  second-name repair turned back into a refusal, the run fails at the twonames image.
+
 ## 2026-12-09 (night): pinned cross-repo build
 
 ### Integration
