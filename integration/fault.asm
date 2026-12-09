@@ -64,21 +64,23 @@ do_div:
 survived:
     lea rsi, [rel msg_survived]
     mov rdx, msg_survived_len
-    mov r12, 1
+    mov rbx, 1
     jmp print_exit
 
 usage:
     lea rsi, [rel msg_usage]
     mov rdx, msg_usage_len
-    mov r12, 2
+    mov rbx, 2
 
-; write(2, rsi, rdx); exit(r12)
+; write(2, rsi, rdx); exit(rbx). A syscall clobbers every register but
+; rcx/r11 (SYSCALL.md), so the status is kept on the stack across the write.
 print_exit:
+    push rbx
     mov rax, SYS_WRITE
     mov rdi, 2
     syscall
+    pop rdi
     mov rax, SYS_EXIT
-    mov rdi, r12
     syscall
 .hang:
     jmp .hang

@@ -104,6 +104,18 @@ python3 integration/acceptance.py --accel kvm  # or tcg
   file and of an empty directory, `-v`/`-n`, and the errors (into its own
   subtree, across file systems, kind mismatch, not empty, read-only, mount
   point, name too long, usage). Boot 3 must find the renamed tree.
+- Open-unlink lifetime: `/bin/holdopen PATH` (from `integration/holdopen.asm`)
+  opens a file, unlinks it, then reads it to the end. Boot 2 reads the
+  60000-byte `/data/big` (indirect block) through a pipe and `/data/docs/readme`
+  this way; the names are gone at once, the blocks are free by boot 3's
+  mount line. Negative control: freeing the inode at unlink crashes the kernel
+  (#GP) at the first `holdopen`.
+- Full disk: a separate 64-block image (`out/disk-<accel>-full.img`) is filled
+  with `cat` until `No space left on device`. The partial file keeps exactly the
+  237568 bytes that fit, `echo` into a new file reports the error with status 1,
+  removing the file frees every block, and a reboot's mount line and the host
+  check confirm it (`-run8.log`, `-run9.log`). Write-through costs one drive
+  flush per write call: about 0.1 s per 4 KiB under KVM, so the image is small.
 - `vbfs.py mkfs|ls|tree|cat|df IMAGE` is also the tool for looking at a disk
   by hand; `make run DISK=path/to/image` boots the kernel with one attached.
 

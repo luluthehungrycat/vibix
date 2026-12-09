@@ -797,6 +797,9 @@ used, an entry naming a freed inode is removed, the second name of an inode
 left by an interrupted rename is removed) or kept (orphan inodes, leaked
 blocks), and reported in
 `VIBIX: /data: check repaired <m> block marks, <e> stale entries and <d> second names; <o> orphan inodes, <l> leaked blocks kept`.
+When the disk is full, a write stores what fits and returns that count; the
+next write returns `-ENOSPC`. Every write call ends with a drive cache flush,
+so small writes are slow (about 0.1 s per call under KVM in the acceptance VM).
 
 **Arguments:**
 - `rdi` = `path`: Path string; a relative path is resolved against the

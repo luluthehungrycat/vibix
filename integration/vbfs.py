@@ -30,8 +30,8 @@ S_IFDIR = 0o040000
 S_IFREG = 0o100000
 
 
-def mkfs(path: Path, size_mib: int):
-    blocks = size_mib * 1024 * 1024 // BLOCK
+def mkfs(path: Path, size_mib: float):
+    blocks = int(size_mib * 1024 * 1024) // BLOCK
     if not DATA_START < blocks <= BLOCK * 8:
         raise SystemExit(f"size must give {DATA_START + 1}..{BLOCK * 8} blocks")
     image = bytearray(blocks * BLOCK)

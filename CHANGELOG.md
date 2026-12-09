@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-09 (night, last): open-unlink and full-disk tests; echo write errors
+
+### Integration
+- `/bin/holdopen` probe (`integration/holdopen.asm`): open, unlink, read to the end. Boot 2
+  reads `/data/big` (through a pipe, 60000 bytes) and `/data/docs/readme` after their names
+  are gone. Negative control: freeing the inode at unlink makes the kernel take a #GP there.
+- Full-disk scenario on a 64-block image: `cat` until ENOSPC leaves exactly the 237568 bytes
+  that fit, `echo` into a new file fails with status 1, `mkdir` (no block) still works,
+  removal frees everything, and a second boot's mount line and the host check agree.
+  `vbfs.py mkfs` accepts fractional sizes. KVM: `PASS: 329 external commands`.
+- Measured: write-through with one flush per write call costs about 0.1 s per 4 KiB write
+  under KVM (1 MiB took 24.9 s), recorded as a known performance limit.
+- Probes keep live values on the stack: every register but rcx/r11 is clobbered by a
+  syscall. The first `holdopen` kept its descriptor in r13 and failed after a pipe write
+  blocked; `fault.asm` kept its exit status in r12 across a write (latent, now fixed).
+
+### GVIBU (branch `claude/mv`)
+- `echo` reported success after a failed write (`echo x > /data/f` on a full disk printed
+  nothing and exited 0). It now prints `echo: write error: <reason>` and exits 1.
+
 ## 2026-12-09 (night, later): rename and mv
 
 ### Kernel

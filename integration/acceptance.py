@@ -295,13 +295,13 @@ def boot(guest: Guest):
     guest.settle(0.3)
 
 
-def expect_mount(guest: Guest, free_blocks: int, free_inodes: int):
+def expect_mount(guest: Guest, free_blocks: int, free_inodes: int, total: int = DISK_MIB * 256):
     """The kernel's /data mount line must report these free counts."""
     m = MOUNT_LINE.search(guest.text)
     expect(m is not None, "no '/data: VBFS on ata0' mount line in the boot output")
     counts = tuple(int(g) for g in m.groups())
-    expect(counts == (DISK_MIB * 256, free_blocks, free_inodes),
-           f"/data mount line: expected {DISK_MIB * 256} blocks, {free_blocks} free, "
+    expect(counts == (total, free_blocks, free_inodes),
+           f"/data mount line: expected {total} blocks, {free_blocks} free, "
            f"{free_inodes} inodes free; got {m.group(0)!r}")
 
 
@@ -458,7 +458,7 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "mv",
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "holdopen", "ls", "mkdir", "mv",
                                       "printenv", "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
@@ -780,8 +780,11 @@ def reboot_scenario(guest: Guest, log, phase: int):
         check_external(guest, "wc -c /data/big", ["  60000 /data/big"], 0, seen)
         check_external(guest, "head -n 2 /data/big", ["y", "y"], 0, seen)
         check_external(guest, "echo replaced > /data/notes", [], 0, seen)
-        check_external(guest, "rm /data/big", [], 0, seen)
-        check_external(guest, "rm /data/docs/readme", [], 0, seen)
+        # Open-unlink lifetime: holdopen opens, unlinks, then reads to the end.
+        check_pipeline(guest, "holdopen /data/big | wc -c", ["  60000"], [0, 0], seen)
+        check_external(guest, "holdopen /data/docs/readme", ["kept across reboots"], 0, seen)
+        check_external(guest, "ls /data/docs", [], 0, seen)
+        check_external(guest, "holdopen /data/big", ["holdopen: open failed"], 1, seen)
         check_external(guest, "rmdir /data/docs", [], 0, seen)
         check_external(guest, "ls -F /data", ["notes"], 0, seen)
         step("boot 2: rename on VBFS: across directories, directories, replacement, errors")
@@ -889,6 +892,53 @@ def damaged_scenario(guest: Guest, log, kind: str):
     return len(seen)
 
 
+FULL_MIB = 0.25  # 64 blocks: 60 for data (each 4 KiB write is flushed: ~0.1 s under KVM)
+
+
+def full_scenario(guest: Guest, log, phase: int):
+    """A 1 MiB disk filled until ENOSPC (phase 1), then rebooted (phase 2)."""
+    def step(name):
+        log(f"[{time.monotonic() - t0:7.2f}s] {name}")
+    t0 = time.monotonic()
+    seen = set()
+    total = int(FULL_MIB * 256)
+    fresh = total - 4
+    boot(guest)
+    if phase == 1:
+        step("full disk: write until ENOSPC, the partial file stays consistent, recover")
+        expect_mount(guest, fresh, 126, total)
+        # Build a 128 KiB file in tmpfs by doubling a 64-byte line, then write
+        # it twice (256 KiB) to /data in cat's large writes. The 58 blocks
+        # left (60, minus the root directory's and the indirect block) hold
+        # 237568 bytes.
+        check_external(guest, "echo " + "x" * 63 + " > /tmp/f0", [], 0, seen)
+        for i in range(1, 12):
+            check_external(guest, f"cat /tmp/f{i - 1} /tmp/f{i - 1} > /tmp/f{i}", [], 0, seen)
+            check_external(guest, f"rm /tmp/f{i - 1}", [], 0, seen)
+        check_external(guest, "wc -c /tmp/f11", [" 131072 /tmp/f11"], 0, seen)
+        began = time.monotonic()
+        out, exits = guest.run("cat /tmp/f11 /tmp/f11 > /data/fill", timeout=60)
+        log(f"          fill: {time.monotonic() - began:.1f}s {out!r} {exits!r}")
+        expect(out == ["cat: /tmp/f11: No space left on device"], f"filling the disk: {out!r}")
+        expect([status for _, status in exits] == [1], f"fill status: {exits!r}")
+        seen.update(pid for pid, _ in exits)
+        check_external(guest, "wc -c /data/fill", [f" {(fresh - 2) * 4096} /data/fill"], 0, seen)
+        check_external(guest, "echo more > /data/more",
+                       ["echo: write error: No space left on device"], 1, seen)
+        check_external(guest, "mkdir /data/d", [], 0, seen)
+        check_external(guest, "rm /data/fill /data/more", [], 0, seen)
+        check_external(guest, "rmdir /data/d", [], 0, seen)
+        check_external(guest, "echo recovered > /data/ok", [], 0, seen)
+        check_external(guest, "cat /data/ok", ["recovered"], 0, seen)
+    else:
+        step("full disk: after the reboot every block of the removed file is free")
+        expect_mount(guest, fresh - 2, 125, total)
+        check_external(guest, "ls /data", ["ok"], 0, seen)
+        check_external(guest, "cat /data/ok", ["recovered"], 0, seen)
+    poweroff(guest, log, seen)
+    return len(seen)
+
+
 def host_check(disk: Path, label: str, log):
     error, report = vbfs.Image(disk).check()
     expect(error is None and not any(report.values()),
@@ -959,9 +1009,18 @@ def main() -> int:
                         host_check(copy, f"the {kind} repair boot", log)
             if phase == 3:
                 host_check(disk, "boot 3", log)
+        full = disk.with_name(f"{disk.stem}-full.img")
+        vbfs.mkfs(full, FULL_MIB)
+        for phase in (1, 2):
+            guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=full)
+            guests.append(guest)
+            guest.start()
+            launched += full_scenario(guest, log, phase)
+            guest.stop()
+            host_check(full, f"full-disk boot {phase}", log)
         verdict, code = "PASS", 0
-        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk "
-            f"and 4 boots of damaged copies")
+        log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk, "
+            f"4 boots of damaged copies and 2 boots of a full disk")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
         if guests:
