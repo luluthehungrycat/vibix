@@ -34,7 +34,9 @@ python3 integration/acceptance.py --accel kvm
   can land inside a pipeline stage's output line; no serial byte may be
   dropped), the full-screen `edit` driven by raw keys (save,
   cursor edits, unsaved-quit warning, read-only save error, status line on
-  the 25th row reported by `ioctl`), a kernel heap that must not drift across cycles, a single terminal echo per line, Ctrl-D and
+  the 25th row reported by `ioctl`), user faults (`/bin/fault`, built from
+  `integration/fault.asm`, raises #PF/#GP/#UD/#DE in ring 3: only that
+  process dies, with the right signal status and kill line), a kernel heap that must not drift across cycles, a single terminal echo per line, Ctrl-D and
   Ctrl-C respawn, and a leak check: free pages after each of the 100
   fork/exec/exit cycles must not drift. The run ends with `poweroff` through
   VIBIT and QEMU exiting by itself. The serial log and step timings go to

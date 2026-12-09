@@ -293,6 +293,21 @@ it delivers the typed bytes without a newline.
 SIGPIPE and returns `-EPIPE`. The default action terminates the writer with
 status 141 before it runs again (`yes | head -n 3` ends).
 
+**User faults:** a CPU exception raised in ring 3 terminates the faulting
+process, as the default action of the matching signal would: page fault,
+general protection, stack-segment, segment-not-present, alignment, bound,
+overflow and control-protection faults → SIGSEGV (status 139); invalid opcode
+→ SIGILL (132); divide error and x87/SIMD exceptions → SIGFPE (136);
+debug/breakpoint → SIGTRAP (133). Installed handlers are not run for these
+faults. Descriptors close and the parent is woken exactly as for `exit`, and
+`waitpid` reclaims the address space. The kernel prints
+`VIBIX: PID <pid> killed by signal <sig>: <exception> (#<vector>) at RIP 0x<rip>, CR2 0x<cr2>, error 0x<err>`
+before the exit line. Exceptions in ring 0, in init (PID 1), and NMI,
+double fault and machine check still print the full register dump and halt.
+Kernel memory, including page 0, is mapped in every address space but
+supervisor-only: user access faults with a protection-violation error code
+(`0x5`).
+
 **Lifecycle serial lines (kernel):**
 - `VIBIX: PID <pid> exited with code <code>` for every termination, by
   `exit` or by signal (code 128 + signal number);
@@ -363,8 +378,9 @@ image end  ├──────────────────┤
 - There are **no guard pages** — a stack deeper than 4 KiB silently overwrites
   the end of the image. Programs that need more should move to a stack of
   their own (GVIBU's `_start` takes 64 KiB from `brk`).
-- A user page fault halts the machine (there is no per-process fault
-  handling yet).
+- A fault in user code terminates only the faulting process (see "User
+  faults" below); a stack that overruns the image into unmapped memory dies
+  with SIGSEGV instead of halting the machine.
 
 ELF binaries get 16 stack pages below `0x2201000` and their segments as the
 program headers describe.

@@ -26,6 +26,12 @@
       "build": ["make", "-C", "vibix-lib", "elf"],
       "output": "vibix-lib/target/x86_64-unknown-none/release/vibix",
       "format": "ELF64 x86-64 static multicall executable (dispatch on argv[0])"
+    },
+    "fault": {
+      "repo": "vibix",
+      "build": ["nasm", "-f", "bin", "-o", "integration/out/fault.bin", "integration/fault.asm"],
+      "output": "integration/out/fault.bin",
+      "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for user faults)"
     }
   },
   "initramfs": [
@@ -43,7 +49,8 @@
     {"path": "bin/ls", "artifact": "gvibu"},
     {"path": "bin/mkdir", "artifact": "gvibu"},
     {"path": "bin/rmdir", "artifact": "gvibu"},
-    {"path": "bin/edit", "artifact": "gvibu"}
+    {"path": "bin/edit", "artifact": "gvibu"},
+    {"path": "bin/fault", "artifact": "fault"}
   ],
   "files": [
     {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}
