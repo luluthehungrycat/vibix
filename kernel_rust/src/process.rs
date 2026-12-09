@@ -1950,6 +1950,12 @@ pub fn sys_waitpid(requested_pid: i64, wstatus: u64, flags: u64) -> i64 {
 
 /// Start the scheduler — switch to init process. Never returns.
 pub unsafe fn start_scheduler(init_pid: u64) -> ! {
+    // No timer tick from here on: once CURRENT_PID names init, a tick would
+    // save this boot stack as init's kernel_rsp, and the context_switch_to
+    // below would then resume that stale frame (seen as a ring-0 page fault
+    // at RIP 0x100006, inside the Multiboot header, in ~1 of 40 TCG boots).
+    // init's frame has IF set, so iretq turns interrupts back on.
+    core::arch::asm!("cli", options(nomem, nostack));
     set_current_pid(init_pid);
     {
         let proc = process(init_pid);
