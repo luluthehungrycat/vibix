@@ -42,6 +42,9 @@ static mut ETC_DIR:  Vnode = unsafe { core::mem::zeroed() };
 pub static mut DEV_DIR:  Vnode = unsafe { core::mem::zeroed() };
 /// Mount point for tmpfs; `vfs_init` sets its `mount` field.
 pub static mut TMP_DIR:  Vnode = unsafe { core::mem::zeroed() };
+/// /data: mount point of the VBFS disk file system (empty and read-only
+/// when no formatted disk is attached).
+pub static mut DATA_DIR: Vnode = unsafe { core::mem::zeroed() };
 
 //==============================================================================
 // Vnode operation implementations
@@ -89,6 +92,7 @@ unsafe fn rootfs_readdir(vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
             2 => (3, &b"etc\0"[..],  V_DIR),
             3 => (4, &b"dev\0"[..],  V_DIR),
             4 => (5, &b"tmp\0"[..],  V_DIR),
+            5 => (6, &b"data\0"[..], V_DIR),
             _ => return 0,
         };
         let de = &mut *dirent;
@@ -140,6 +144,7 @@ pub unsafe fn rootfs_lookup(dir: &mut Vnode, name: &[u8]) -> Result<&'static mut
             b"etc"  => return Ok(&mut ETC_DIR),
             b"dev"  => return Ok(&mut DEV_DIR),
             b"tmp"  => return Ok(&mut TMP_DIR),
+            b"data" => return Ok(&mut DATA_DIR),
             _ => {}
         }
     }
@@ -246,6 +251,15 @@ pub unsafe fn rootfs_init() {
         ops: root_ops,
         mode: V_DIR | 0o777,
         ino: 5,
+        size: 0,
+        fs_type: FsType::RootFS,
+        data: ptr::null_mut(),
+        mount: None,
+    });
+    ptr::write(&mut DATA_DIR, Vnode {
+        ops: root_ops,
+        mode: V_DIR | 0o755,
+        ino: 6,
         size: 0,
         fs_type: FsType::RootFS,
         data: ptr::null_mut(),

@@ -7,6 +7,7 @@
 
 #![no_std]
 
+mod ata;
 mod elf;
 mod fb;
 mod gdt;
