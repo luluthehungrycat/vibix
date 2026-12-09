@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-09: user faults terminate the process, not the machine
+
+### Kernel
+- **Per-process fault handling** (`interrupts.rs`, `interrupts.asm`): `interrupt_handler` now
+  returns the kernel stack pointer `isr_common` resumes from. A CPU exception raised in ring 3
+  by any process except init prints `VIBIX: PID n killed by signal s: <exception> (#v) at RIP
+  ..., CR2 ..., error ...`, marks the process a zombie with status 128 + signal (SIGSEGV for
+  #PF/#GP/#SS/#NP/#AC/#BR/#OF/#CP, SIGILL for #UD, SIGFPE for #DE/#MF/#XM, SIGTRAP for
+  #DB/#BP) and switches to the next process through `scheduler_switch_exit`, the same path
+  `exit` takes. Before, any user fault halted the machine. Ring-0 faults, faults in init, NMI,
+  double fault and machine check keep the full dump and halt.
+- Observed: page 0 and kernel memory are present but supervisor-only in user address spaces
+  (user reads fault with error code 0x5, protection violation), not unmapped.
+
+### Integration
+- `integration/fault.asm` (new): a flat NASM probe, installed as `/bin/fault` in the
+  acceptance image, that reads address 0, reads kernel memory at 0x100000, executes `hlt`,
+  `ud2`, or divides by zero. `manifest.json` builds it with `nasm -f bin` into `out/`.
+- `acceptance.py`: user-fault step — each mode must end with exactly one kill line naming the
+  probe's PID, signal, vector, a RIP inside the probe and (for page faults) the expected CR2
+  with the user bit set; status 139/132/136; `/bin/fault null | cat` ends both stages (139, 0);
+  the shell keeps working; pages and heap return to the baseline. The kill line is cut out of
+  program output with the other kernel lines.
+- Negative control: with the previous handler the guest halts at the first probe and the run
+  fails with `VIBIX: EXCEPTION`.
+- Docs: `SYSCALL.md` (user faults, memory layout note), `ROADMAP.md`, `integration/README.md`.
+
 ## 2026-12-08 (evening): full-screen editor, ioctl
 
 ### Kernel

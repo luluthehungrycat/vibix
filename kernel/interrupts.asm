@@ -307,9 +307,12 @@ isr_common:
     ; First argument = frame pointer (rsp points to saved r15)
     mov rdi, rsp
 
-    ; Call the Rust handler
+    ; Call the Rust handler. It returns the kernel stack pointer to resume
+    ; from: this frame, or the next process's frame when it terminated a
+    ; faulting user process.
     extern interrupt_handler
     call interrupt_handler
+    mov rsp, rax
 
     ; Restore registers (reverse order)
     pop rax

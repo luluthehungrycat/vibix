@@ -144,6 +144,16 @@ alarm, syslog, times, uname, uptime
   byte returned. Negative control: without syscall 34 the editor falls back to 24 rows and the
   row-25 check fails.
 
+### User faults kill the process, not the machine (2026-12-09)
+- A CPU exception in ring 3 (page fault, #GP, #UD, divide error, ...) terminates only the
+  faulting process with status 128 + signal (139 SIGSEGV, 132 SIGILL, 136 SIGFPE) and a
+  `VIBIX: PID n killed by signal ...` line; the shell and the rest of the system keep running.
+  Ring-0 faults, faults in init, NMI, double fault and machine check still halt.
+- Acceptance probe `/bin/fault` (flat NASM binary from `integration/fault.asm`, acceptance
+  image only): null read, kernel-memory read, `hlt`, `ud2`, divide by zero, and a faulting
+  pipeline stage; every page and heap byte is returned. Negative control: with the old
+  handler the first probe halts the guest (`VIBIX: EXCEPTION`).
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks

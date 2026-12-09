@@ -35,7 +35,10 @@ REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap b
 # writes each padding space separately). Cut them out of the byte stream
 # before splitting lines, so program output stays intact around them.
 KERNEL_LINE = re.compile(r"VIBIX: (?:PID \d+ exited with code \d+|reaped PID \d+, \d+ pages free, "
-                         r"\d+ heap bytes free, \d+ serial bytes dropped)\n\r?")
+                         r"\d+ heap bytes free, \d+ serial bytes dropped|PID \d+ killed by signal [^\n]*)\n\r?")
+# A CPU exception in ring 3 terminates only the faulting process.
+KILL_LINE = re.compile(r"VIBIX: PID (\d+) killed by signal (\d+): [^\n]* \(#(\d+)\) at RIP 0x([0-9a-f]+), "
+                       r"CR2 0x([0-9a-f]+), error 0x([0-9a-f]+)")
 
 
 def output_lines(segment: str):
@@ -412,7 +415,7 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "head", "ls", "mkdir", "printenv",
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "printenv",
                                       "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
@@ -506,6 +509,42 @@ def scenario(guest: Guest, log):
     # Text buffer, screen buffer and stack come from brk: all returned at exit.
     expect(guest.reaps[-1][1] == base_pages and guest.heap[-1] == base_heap,
            f"editor sessions must return every page and heap byte: "
+           f"{base_pages}/{base_heap} before, {guest.reaps[-1][1]}/{guest.heap[-1]} after")
+
+    step("user faults: the faulting process dies with a signal status, the system keeps running")
+    # The first exec caches /bin/fault's initramfs vnode; baseline after it.
+    check_external(guest, "/bin/fault", ["usage: fault null|kernel|priv|ud|div"], 2, seen)
+    base_pages, base_heap = guest.reaps[-1][1], guest.heap[-1]
+    # mode -> (signal, exception vector, status); CR2 only for page faults.
+    faults = {
+        "null": (11, 14, 139, 0x0),
+        "kernel": (11, 14, 139, 0x100000),
+        "priv": (11, 13, 139, None),
+        "ud": (4, 6, 132, None),
+        "div": (8, 0, 136, None),
+    }
+    for mode, (sig, vector, status, cr2) in faults.items():
+        start = len(guest.text)
+        pid = check_external(guest, f"/bin/fault {mode}", [], status, seen)
+        kills = KILL_LINE.findall(guest.text[start:])
+        expect(len(kills) == 1, f"fault {mode}: expected one kill line, got {kills!r}")
+        kpid, ksig, kvec, rip, kcr2, err = kills[0]
+        expect((int(kpid), int(ksig), int(kvec)) == (pid, sig, vector),
+               f"fault {mode}: expected PID {pid} signal {sig} vector {vector}, got {kills[0]!r}")
+        expect(0x2000000 <= int(rip, 16) < 0x2001000, f"fault {mode}: RIP 0x{rip} outside the probe image")
+        if cr2 is not None:
+            expect(int(kcr2, 16) == cr2, f"fault {mode}: expected CR2 0x{cr2:x}, got 0x{kcr2}")
+            # Error code bit 2: the access came from user mode.
+            expect(int(err, 16) & 0x4, f"fault {mode}: page fault error 0x{err} lacks the user bit")
+        if mode == "kernel":
+            # Kernel memory is mapped in every address space (bit 0, a
+            # protection violation) but not user-accessible.
+            expect(int(err, 16) & 0x1, f"fault kernel: error 0x{err}: kernel page not present")
+    # A faulting pipeline stage closes its descriptors like exit() does.
+    check_pipeline(guest, "/bin/fault null | cat", [], [139, 0], seen)
+    check_pipeline(guest, "echo still here | cat", ["still here"], [0, 0], seen)
+    expect(guest.reaps[-1][1] == base_pages and guest.heap[-1] == base_heap,
+           f"killed processes must return every page and heap byte: "
            f"{base_pages}/{base_heap} before, {guest.reaps[-1][1]}/{guest.heap[-1]} after")
 
     step("redirection and syntax errors are reported before anything runs")
