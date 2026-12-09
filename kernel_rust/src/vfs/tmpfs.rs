@@ -348,19 +348,21 @@ pub unsafe fn tmpfs_rename(old_dir: &Vnode, old_name: &[u8], new_dir: &Vnode, ne
     if new_name.len() > TMPFS_NAME_MAX {
         return -ENAMETOOLONG;
     }
-    let source = match tmpfs_lookup(old_dir, old_name) {
-        Ok(vn) => node_of(vn),
+    let source_vn: *mut Vnode = match tmpfs_lookup(old_dir, old_name) {
+        Ok(vn) => vn,
         Err(e) => return -e,
     };
+    let source_is_dir = node_of(source_vn).is_dir;
     if let Ok(vn) = tmpfs_lookup(new_dir, new_name) {
-        let target = node_of(vn);
-        if ptr::eq(target, source) {
-            return 0;
+        let target_vn: *mut Vnode = vn;
+        if target_vn == source_vn {
+            return 0; // compare before taking a second &mut to one node
         }
-        if source.is_dir && !target.is_dir {
+        let target = node_of(target_vn);
+        if source_is_dir && !target.is_dir {
             return -ENOTDIR;
         }
-        if !source.is_dir && target.is_dir {
+        if !source_is_dir && target.is_dir {
             return -EISDIR;
         }
         if target.is_dir {
@@ -372,6 +374,7 @@ pub unsafe fn tmpfs_rename(old_dir: &Vnode, old_name: &[u8], new_dir: &Vnode, ne
         target.linked = false;
         release_if_unused(target);
     }
+    let source = node_of(source_vn);
     source.parent = parent;
     source.name[..new_name.len()].copy_from_slice(new_name);
     source.name_len = new_name.len();
