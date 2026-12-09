@@ -430,7 +430,10 @@ pub fn process_mut_if(pid: u64) -> Option<&'static mut Process> {
 /// setpgid(pid, pgid) (syscall 36): put `pid` (0 = the caller), which must
 /// be the caller or one of its children, into group `pgid` (0 = its own
 /// PID). The group must be the target's own PID (a new group) or an existing
-/// group that has a live member which is the caller or one of its children.
+/// group with a member that is the caller or one of its children. A member
+/// that has exited but is not reaped yet still counts: a pipeline's first
+/// stage may finish before the shell forks the next one, and the later
+/// stages must still join its group.
 /// Returns 0, -ESRCH (3) or -EPERM (1).
 pub fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64) -> u64 {
     let caller = current_pid();
@@ -448,7 +451,7 @@ pub fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64) -> u64 {
         unsafe {
             for slot in PROCESS_TABLE.slots.iter() {
                 if let Some(p) = slot {
-                    if p.pgid == pgid && p.state != ProcessState::Zombie
+                    if p.pgid == pgid
                         && (p.pid == caller || p.parent_pid == caller) && p.pid > 2
                     {
                         joinable = true;
@@ -475,11 +478,11 @@ pub fn sys_getpgid(pid: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
     }
 }
 
-/// Whether group `pgid` has a live user process other than PID 1.
-pub fn group_alive(pgid: u64) -> bool {
+/// Whether group `pgid` exists: it has a user process other than PID 1 that
+/// is not reaped yet (an exited, unreaped member counts, as for setpgid).
+pub fn group_exists(pgid: u64) -> bool {
     unsafe {
-        PROCESS_TABLE.slots.iter().flatten()
-            .any(|p| p.pgid == pgid && p.pid > 2 && p.state != ProcessState::Zombie)
+        PROCESS_TABLE.slots.iter().flatten().any(|p| p.pgid == pgid && p.pid > 2)
     }
 }
 

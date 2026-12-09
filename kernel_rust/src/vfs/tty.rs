@@ -534,12 +534,13 @@ pub unsafe fn tty_ioctl(_vnode: *mut Vnode, request: u64, arg: u64) -> i32 {
             0
         }
         // TIOCSPGRP (0x5410): make group *arg the foreground group. It must
-        // have a live member (-EPERM otherwise); 0 clears it (legacy rule).
+        // exist, i.e. have an unreaped member (-EPERM otherwise); 0 clears it
+        // (legacy rule). Ctrl-C still signals only its live members.
         0x5410 => {
             let mut raw = [0u8; 4];
             core::ptr::copy_nonoverlapping(arg as *const u8, raw.as_mut_ptr(), 4);
             let pgid = u32::from_ne_bytes(raw) as u64;
-            if pgid != 0 && !crate::process::group_alive(pgid) {
+            if pgid != 0 && !crate::process::group_exists(pgid) {
                 return -EPERM;
             }
             FG_PGRP = pgid;

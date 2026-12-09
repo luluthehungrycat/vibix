@@ -221,6 +221,16 @@ GVIBU `printenv` still prints an empty line for an unset variable (the VIBIX one
 
 ## 📋 Short Tasks (Next)
 
+### Known bugs (found 2026-12-09, not fixed yet)
+- **nanosleep (5) hangs the system.** It busy-waits for PIT ticks inside the syscall, where
+  interrupts are masked (FMASK clears IF), so the tick count never moves and the only CPU
+  spins forever. Nothing in VIBIT, VISH or GVIBU calls it today; a `sleep` command needs it
+  fixed first (block the caller until a wake tick instead of spinning).
+- **Kernel heap high-water.** The first run of each new kind of command leaves 80 bytes of
+  kernel heap unavailable for good (`true`, `false`, `fds`, `edit`, ...); repeats of a
+  command are byte-stable (100 launch/wait cycles, repeated jobs). Cause not yet traced
+  (allocator remnant or a lazily created table).
+
 ### Follow-up OpenSpec changes from PR #8 review
 - **TTY foreground SIGINT** (`fix-tty-sigint-foreground-reader`): completed foreground-reader routing,
   wakeup, bounded integration coverage, and deterministic no-reader/stale/non-blocked/blocked-owner cases.

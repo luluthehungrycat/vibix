@@ -10,6 +10,11 @@
   ones, so a pipeline whose stages read pipes or nothing (`yes | head -n 999999999 > /dev/null`)
   stops; before, only a stage blocked on the tty was signalled and such a job ran forever.
   Without a foreground group the old rule (SIGINT to the blocked tty reader) still applies.
+- A group exists while it has an unreaped member: a pipeline's first stage that exits before
+  the next stage is forked (a zombie the shell has not reaped) no longer makes the later
+  stages' `setpgid` fail, which left them in the shell's group where Ctrl-C could not reach
+  them (`true | yes > /dev/null`). Found by review; `/bin/pgjoin` reproduces it
+  deterministically (`leader ok join err group other` before, `... join ok group same` after).
 
 ### VISH (branch `claude/job-pgrp`)
 - Each pipeline is one process group made the foreground for its lifetime; the shell takes
@@ -28,7 +33,14 @@
   in pipelines and under redirections. Negative controls: without exec closing descriptors
   above 2 the run fails with `'fds | cat': got ['0 1 2 3 4']`; the previous VISH (no
   process groups) with the new kernel times out on the first Ctrl-C of `yes | head`.
-- KVM: `PASS: 365 external commands`.
+- `/bin/pgjoin` probe (`integration/pgjoin.asm`) and Ctrl-C of jobs whose first stages end
+  on their own (`true | yes`, `true | true | yes | cat`, four repeats each). Free pages must
+  not drift across repeats and the kernel heap must match exactly across the job section
+  (the long-lived shell may grow by a page across different jobs, so pages are not compared
+  across them).
+- Found on the way, not fixed (ROADMAP "Known bugs"): `nanosleep` hangs the system; the
+  first run of each new command keeps 80 bytes of kernel heap.
+- KVM: `PASS: 389 external commands`.
 
 ## 2026-12-09 (night): boot race between the first tick and the first switch
 

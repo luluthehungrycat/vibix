@@ -292,11 +292,13 @@ def run_keys(guest: Guest, keys: bytes, exits_expected: int, timeout: float = 10
 
 
 def interrupt_job(guest: Guest, command: str, stages: int, seen: set, running: float = 1.0,
-                  ignored: bytes = b""):
+                  ignored: bytes = b"", finished: int = 0):
     """Start a job that runs until interrupted, press Ctrl-C after `running`
     seconds, and require every stage to die of SIGINT (status 130) while the
     shell itself keeps running (VIBIT reaps nothing) and prompts again.
-    `ignored` keys are typed first and must leave every stage running."""
+    `ignored` keys are typed first and must leave every stage running.
+    `finished` leading stages end by themselves (status 0) before Ctrl-C;
+    the `stages` others must still be in the job when it comes."""
     start = len(guest.text)
     guest.send(command)
     end = time.monotonic() + running
@@ -307,11 +309,13 @@ def interrupt_job(guest: Guest, command: str, stages: int, seen: set, running: f
         end = time.monotonic() + running
         while time.monotonic() < end:
             guest.pump(0.05)
-    expect(not EXIT_LINE.search(guest.text[start:]), f"{command!r}: a stage ended before Ctrl-C")
+    early = [int(m.group(2)) for m in EXIT_LINE.finditer(guest.text[start:])]
+    expect(early == [0] * finished,
+           f"{command!r}: expected {finished} stage(s) to finish with 0 before Ctrl-C, got {early!r}")
     guest.conn.sendall(b"\x03")
     segment = guest.wait_for(
         f"every stage of {command!r} and a new prompt after Ctrl-C",
-        lambda t: t[start:] if len(EXIT_LINE.findall(t[start:])) >= stages
+        lambda t: t[start:] if len(EXIT_LINE.findall(t[start:])) >= stages + finished
         and t[start:].endswith(PROMPT) else None, 10)
     # The whole prompt, trailing space included, must be in before the next
     # command is typed, or that space lands in the next command's echo.
@@ -319,7 +323,7 @@ def interrupt_job(guest: Guest, command: str, stages: int, seen: set, running: f
     segment = guest.text[start:]
     expect(segment.endswith(PROMPT), f"{command!r}: output continued after the prompt: {segment[-80:]!r}")
     exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
-    expect([code for _, code in exits] == [130] * stages,
+    expect([code for _, code in exits] == [0] * finished + [130] * stages,
            f"{command!r}: every stage must exit with 130 after Ctrl-C, got {exits!r}")
     expect("VIBIT: reaped child" not in segment, f"{command!r}: Ctrl-C of a job killed the shell")
     for pid, _ in exits:
@@ -545,7 +549,7 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "fds", "head", "holdopen", "ls", "mkdir", "mv",
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "fds", "head", "holdopen", "ls", "mkdir", "mv", "pgjoin",
                                       "printenv", "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
@@ -804,8 +808,17 @@ def scenario(guest: Guest, log):
     check_external(guest, "echo after interrupt", ["after interrupt"], 0, seen)
 
     step("Ctrl-C interrupts every stage of the foreground job; the shell survives")
+    # A stage that ends before the next one is forked is an unreaped zombie
+    # in the job's group; later stages must still join it. The probe makes
+    # that order deterministic: it forks a leader, waits on
+    # a pipe until the leader has exited (unreaped), then forks again and
+    # joins the leader's group (it forks 2 children of its own).
+    out, exits = guest.run("pgjoin")
+    expect(out == ["pgjoin: leader ok join ok group same"],
+           f"a stage must join a group whose leader exited but is not reaped yet: {out!r}")
+    expect(sorted(code for _, code in exits) == [0, 0, 0], f"pgjoin: exit records {exits!r}")
     check_external(guest, "echo before jobs", ["before jobs"], 0, seen)
-    base_pages = guest.reaps[-1][1]
+    base_heap = guest.heap[-1]
     interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen)   # no stage reads the tty
     interrupt_job(guest, "cat | wc -l", 2, seen)                            # only the first one does
     interrupt_job(guest, "yes | cat | wc -c", 3, seen)
@@ -815,10 +828,20 @@ def scenario(guest: Guest, log):
     interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen, ignored=b"\x1a")
     check_external(guest, "echo job &", ["job &"], 0, seen)
     interrupt_job(guest, "yes > /dev/null &", 1, seen)
+    # Repeats of one job must end at the same free-page count: a per-job
+    # leak drifts. (Across different jobs the long-lived shell's own heap may
+    # grow by a page, e.g. while its history fills, so the page count is
+    # compared only between repeats; the kernel heap must match exactly.)
+    for command, stages, finished in (("true | yes > /dev/null", 1, 1),
+                                      ("true | true | yes | cat > /dev/null", 2, 2)):
+        pages = []
+        for _ in range(4):
+            interrupt_job(guest, command, stages, seen, finished=finished)
+            pages.append(guest.reaps[-1][1])
+        expect(len(set(pages[1:])) == 1, f"{command!r}: free pages drift across repeats: {pages}")
     check_external(guest, "echo after jobs", ["after jobs"], 0, seen)
-    after_pages = guest.reaps[-1][1]
-    expect(after_pages == base_pages,
-           f"interrupted jobs must return every page: {base_pages} before, {after_pages} after")
+    expect(guest.heap[-1] == base_heap,
+           f"interrupted jobs must return all kernel heap: {base_heap} before, {guest.heap[-1]} after")
 
     step("poweroff through VIBIT")
     poweroff(guest, log, seen)

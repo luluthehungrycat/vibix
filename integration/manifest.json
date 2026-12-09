@@ -44,6 +44,12 @@
       "build": ["nasm", "-f", "bin", "-o", "integration/out/fds.bin", "integration/fds.asm"],
       "output": "integration/out/fds.bin",
       "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for descriptor ownership)"
+    },
+    "pgjoin": {
+      "repo": "vibix",
+      "build": ["nasm", "-f", "bin", "-o", "integration/out/pgjoin.bin", "integration/pgjoin.asm"],
+      "output": "integration/out/pgjoin.bin",
+      "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for joining a group whose leader exited)"
     }
   },
   "initramfs": [
@@ -65,7 +71,8 @@
     {"path": "bin/edit", "artifact": "gvibu"},
     {"path": "bin/fault", "artifact": "fault"},
     {"path": "bin/holdopen", "artifact": "holdopen"},
-    {"path": "bin/fds", "artifact": "fds"}
+    {"path": "bin/fds", "artifact": "fds"},
+    {"path": "bin/pgjoin", "artifact": "pgjoin"}
   ],
   "files": [
     {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}

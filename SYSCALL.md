@@ -1148,11 +1148,11 @@ descriptor's vnode, which checks `arg` itself. The terminal understands:
   unsigned integer (0 = none).
 - `TIOCSPGRP` (0x5410): reads a 4-byte group ID and makes it the foreground
   group, which receives Ctrl-C (see "Signals from the tty"). The group must
-  have a live member; 0 clears the foreground group. There is one terminal
+  exist (a member not yet reaped); 0 clears the foreground group. There is one terminal
   and one user, so any process may set it.
 
 **Return:** 0, or `-EBADF`, `-ENOTTY` (no ioctl for this descriptor or an
-unknown request), `-EFAULT` (bad `arg`), `-EPERM` (TIOCSPGRP: no live
+unknown request), `-EFAULT` (bad `arg`), `-EPERM` (TIOCSPGRP: no unreaped
 process in that group).
 
 ---
@@ -1199,8 +1199,10 @@ int setpgid(int pid, int pgid);
 `pgid` (0 = a new group whose ID is `pid`). Every process starts in its
 parent's group (`fork` copies it); PID 1 is group 1. The target must be the
 caller or one of its children and not PID 1. A group other than the target's
-own ID must already exist with a live member that is the caller or one of its
-children, so a shell can collect the stages of one pipeline. Both the shell
+own ID must already exist with a member that is the caller or one of its
+children, so a shell can collect the stages of one pipeline. A member that has
+exited but is not reaped yet counts: a first stage that finishes before the
+next one is forked still holds its group. Both the shell
 and the child may make the same call; the second one changes nothing.
 
 **Return:** 0, or `-ESRCH` (3: no such process, not the caller or its child,
