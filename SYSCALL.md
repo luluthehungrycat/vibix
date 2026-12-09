@@ -1,8 +1,8 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.4  
+**Version:** 2.5  
 **Status:** Stable  
-**Last updated:** 2026-12-07
+**Last updated:** 2026-12-08
 
 This document defines the VIBIX system call interface — the contract between
 user-mode programs and the kernel.  Any program targeting VIBIX must follow
@@ -132,9 +132,10 @@ syscall             ; ⟶ rax = bytes written
 | 31 | `unlink`   | `int unlink(const char *path)`                                | ✅     |
 | 32 | `mkdir`    | `int mkdir(const char *path, int mode)`                       | ✅     |
 | 33 | `rmdir`    | `int rmdir(const char *path)`                                 | ✅     |
+| 34 | `ioctl`    | `int ioctl(int fd, unsigned long request, void *arg)`         | ✅ TTY |
 
 Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
-documented here; 34–63 are reserved for future expansion.
+documented here; 35–63 are reserved for future expansion.
 
 ---
 
@@ -295,8 +296,12 @@ status 141 before it runs again (`yes | head -n 3` ends).
 **Lifecycle serial lines (kernel):**
 - `VIBIX: PID <pid> exited with code <code>` for every termination, by
   `exit` or by signal (code 128 + signal number);
-- `VIBIX: reaped PID <pid>, <n> pages free` when a parent reaps a child (leak
-  evidence: identical fork/exec/exit cycles must return to the same count);
+- `VIBIX: reaped PID <pid>, <n> pages free, <h> heap bytes free, <d> serial
+  bytes dropped` when a parent reaps a child (leak evidence: identical
+  fork/exec/exit cycles must return to the same counts; `d` counts bytes the
+  serial driver gave up on after its busy-wait timeout, so lost output can be
+  told from wrong output). These lines can fall between two writes of another
+  running process, inside its output line.
 - `VIBIX: fork by PID <pid> failed: <reason>` when `fork` returns an error;
 - `VIBIX: reboot refused for PID <pid> ...` and the `reboot` markers.
 
@@ -341,24 +346,33 @@ readers that treat every non-positive result as end of file now stop on
 
 ### User address space
 
+Flat binaries:
+
 ```
 0x2000000  ┌──────────────────┐  ← _start (entry point)
-           │  code + rodata   │  ← 4 KiB page (user r/w)
-0x2001000  ├──────────────────┤
-           │  user stack      │  ← 4 KiB page (user r/w), grows downward
-0x2002000  └──────────────────┘  ← initial RSP
+           │  the file image  │  ← ceil(size / 4 KiB) pages (at least 2), user r/w
+image end  ├──────────────────┤
+           │  user stack      │  ← one 4 KiB page, grows downward
+           └──────────────────┘  ← initial RSP (argv/envp strings at the top)
 ```
 
-- Both pages have `PAGE_USER_RW` (present + writable + user-accessible).
-- There are **no guard pages** — stack overflow will silently corrupt the code
-  page below.
-- The stack is **4 KiB total** — deep call chains or large stack allocations
-  will overflow.
+- All pages have `PAGE_USER_RW` (present + writable + user-accessible).
+- Only the file's bytes are loaded: a `.bss` that `objcopy -O binary` leaves
+  out of the file is **not mapped**, and its addresses fall on the stack page.
+  Link `.bss` into the file (GVIBU's `vibix.ld` does).
+- There are **no guard pages** — a stack deeper than 4 KiB silently overwrites
+  the end of the image. Programs that need more should move to a stack of
+  their own (GVIBU's `_start` takes 64 KiB from `brk`).
+- A user page fault halts the machine (there is no per-process fault
+  handling yet).
+
+ELF binaries get 16 stack pages below `0x2201000` and their segments as the
+program headers describe.
 
 ### User heap (brk area)
 
 ```
-0x201_0000  ┌──────────────────┐  ← initial program break
+0x500_0000  ┌──────────────────┐  ← initial program break (BRK_START)
             │  heap (brk)      │  ← dynamically allocated pages
             ⋮                  ⋮
             ⋮                  ⋮
@@ -1052,10 +1066,31 @@ open stays usable through its descriptors until closed.
 
 ---
 
+### 34 — ioctl
+
+```c
+int ioctl(int fd, unsigned long request, void *arg);
+```
+
+**Description:** Device control. The request goes to the operation of the
+descriptor's vnode, which checks `arg` itself. The terminal understands:
+- `TIOCGWINSZ` (0x5413): writes `struct winsize` (8 bytes: `ws_row`,
+  `ws_col`, two unused u16). The size is fixed at 25 rows × 80 columns; the
+  serial line carries no size information.
+- `TCGETS` (0x5401), `TCSETS`/`TCSETSW`/`TCSETSF` (0x5402–0x5404): the same
+  60-byte termios as `tcgetattr`/`tcsetattr`; `TCSETSF` also discards unread
+  input.
+
+**Return:** 0, or `-EBADF`, `-ENOTTY` (no ioctl for this descriptor or an
+unknown request), `-EFAULT` (bad `arg`).
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-08 | 2.5     | ioctl (34): TIOCGWINSZ and TCGETS/TCSETS* on the terminal; memory layout corrected (flat stack after the image, brk from 0x5000000) |
 | 2026-12-08 | 2.4     | tcsetattr applies ICANON/ECHO/ISIG (raw mode); tcgetattr reports them; tcgetattr/tcsetattr errors are negative |
 | 2026-12-08 | 2.3     | tmpfs directories: mkdir (32), rmdir (33), EBUSY, ENOTEMPTY; getdents continues across calls and reports real d_type; /bin, /sbin, /etc list their files |
 | 2026-12-08 | 2.2     | User pointers validated (EFAULT); exec only from initramfs (EACCES). Writable tmpfs at /tmp: open creates (O_CREAT), truncates (O_TRUNC) and appends (O_APPEND); relative paths in open; canonical chdir; documented chdir/getcwd; new unlink (31); EEXIST, EFBIG, ENOSPC |

@@ -1921,10 +1921,11 @@ pub fn sys_waitpid(requested_pid: i64, wstatus: u64, flags: u64) -> i64 {
                 let mut serial = crate::serial::SerialPort::new();
                 let _ = write!(
                     serial,
-                    "VIBIX: reaped PID {}, {} pages free, {} heap bytes free\n",
+                    "VIBIX: reaped PID {}, {} pages free, {} heap bytes free, {} serial bytes dropped\n",
                     pid,
                     pmm.available_pages(),
-                    crate::kmm::free_bytes()
+                    crate::kmm::free_bytes(),
+                    crate::serial::dropped_bytes()
                 );
             }
             pid as i64

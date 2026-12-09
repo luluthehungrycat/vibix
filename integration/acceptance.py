@@ -29,7 +29,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROMPT = "vish$ "
 EXIT_LINE = re.compile(r"VIBIX: PID (\d+) exited with code (\d+)")
-REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap bytes free")
+REAP_LINE = re.compile(r"VIBIX: reaped PID (\d+), (\d+) pages free, (\d+) heap bytes free, (\d+) serial bytes dropped")
+# The kernel prints its lifecycle lines whenever a process exits or is reaped,
+# which can fall between two writes of a still-running pipeline stage (wc
+# writes each padding space separately). Cut them out of the byte stream
+# before splitting lines, so program output stays intact around them.
+KERNEL_LINE = re.compile(r"VIBIX: (?:PID \d+ exited with code \d+|reaped PID \d+, \d+ pages free, "
+                         r"\d+ heap bytes free, \d+ serial bytes dropped)\n\r?")
+
+
+def output_lines(segment: str):
+    """Program and shell output lines of `segment`, kernel lines removed."""
+    text = KERNEL_LINE.sub("", segment)
+    lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", text)]
+    return [l for l in lines if l]
 FATAL = (
     "VIBIX: PANIC",
     "VIBIX: EXCEPTION",
@@ -40,6 +53,8 @@ FATAL = (
     "vish: fork failed",
 )
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Full-screen output also uses private modes such as ESC [ ? 25 l.
+SCREEN_CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CYCLES = 100  # more launches than MAX_PROCS (64); also drives PIDs past 99
 
 
@@ -110,6 +125,12 @@ class Guest:
     def text(self) -> str:
         return self.output.decode("utf-8", errors="replace")
 
+    @property
+    def dropped(self) -> int:
+        """Serial bytes the kernel gave up on, from the latest reap line."""
+        counts = [int(m.group(4)) for m in REAP_LINE.finditer(self.text)]
+        return counts[-1] if counts else 0
+
     def pump(self, timeout: float):
         if not self.eof:
             for key, _ in self.selector.select(timeout):
@@ -172,11 +193,10 @@ class Guest:
             lambda t: t[start:t.index(PROMPT, start)] if PROMPT in t[start:] else None,
             timeout,
         )
-        lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
         exits = [(int(m.group(1)), int(m.group(2))) for m in EXIT_LINE.finditer(segment)]
         self.reaps.extend((int(m.group(1)), int(m.group(2))) for m in REAP_LINE.finditer(segment))
         self.heap.extend(int(m.group(3)) for m in REAP_LINE.finditer(segment))
-        body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+        body = output_lines(segment)
         # The canonical-mode TTY echoes the line exactly once; vish reads
         # cooked lines and must not echo it again.
         if not body or body[0] != command:
@@ -239,8 +259,7 @@ def run_keys(guest: Guest, keys: bytes, exits_expected: int, timeout: float = 10
     for m in REAP_LINE.finditer(segment):
         guest.reaps.append((int(m.group(1)), int(m.group(2))))
         guest.heap.append(int(m.group(3)))
-    lines = [ANSI.sub("", l).replace("\r", "") for l in re.split(r"\r?\n", segment)]
-    body = [l for l in lines if l and not EXIT_LINE.search(l) and not REAP_LINE.search(l)]
+    body = output_lines(segment)
     if body and body[-1] == PROMPT:
         body.pop()  # the fresh prompt that ended the command
     return body, exits
@@ -393,7 +412,7 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "false", "head", "ls", "mkdir", "printenv",
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "head", "ls", "mkdir", "printenv",
                                       "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
@@ -424,6 +443,70 @@ def scenario(guest: Guest, log):
     check_external(guest, "rmdir /tmp", ["rmdir: /tmp: Device or resource busy"], 1, seen)
     check_external(guest, "rmdir /tmp/keep", ["rmdir: /tmp/keep: Not a directory"], 1, seen)
     check_external(guest, "ls /nope", ["ls: /nope: No such file or directory"], 2, seen)
+
+    step("full-screen editor: raw keys, save, quit with unsaved changes, errors")
+    # The first exec of /bin/edit caches its initramfs vnode in the kernel
+    # heap for good; take the baseline after it, so the comparison at the
+    # end catches anything an editor session itself fails to return.
+    check_external(guest, "edit", ["usage: edit FILE"], 2, seen)
+    base_pages, base_heap = guest.reaps[-1][1], guest.heap[-1]
+
+    def edit_session(path, ready, steps, quit_keys=b"\x11"):
+        """Start `edit path` and wait for its first screen to show `ready`.
+        Each step types keys and waits for the redrawn screen to show the
+        given text; `quit_keys` must end the editor. Returns the exits."""
+        start = len(guest.text)
+        guest.send(f"edit {path}")
+        guest.wait_for(f"editor screen for {path}",
+                       lambda t: ready in SCREEN_CONTROL.sub("", t[start:]), 10)
+        for keys, shown in steps:
+            mark = len(guest.text)
+            guest.conn.sendall(keys)
+            guest.wait_for(f"editor showing {shown!r} after {keys!r}",
+                           lambda t: shown in SCREEN_CONTROL.sub("", t[mark:]), 10)
+        _, exits = run_keys(guest, quit_keys, 1)
+        raw = guest.text[start:]
+        expect("\x1b[?1049h" in raw and "\x1b[?1049l" in raw,
+               f"edit must enter and leave the alternate screen: {raw[-200:]!r}")
+        expect(len(exits) == 1 and exits[0][1] == 0, f"edit {path}: expected exit 0, got {exits!r}")
+        # The status line sits on the last row of the 80x25 terminal the
+        # kernel reports through ioctl(TIOCGWINSZ); without it edit assumes 24.
+        expect("\x1b[25;1H\x1b[7m" in raw, f"status line must be on row 25: {raw[-300:]!r}")
+        seen.update(pid for pid, _ in exits)
+        return exits
+
+    # A new file: type two lines (Enter is CR from a terminal), save, quit.
+    # Saving adds the missing final newline: 11 typed bytes, 12 written.
+    edit_session("/tmp/notes", "/tmp/notes | line 1, col 1 | New file", [
+        (b"hello\rworld", "/tmp/notes [modified] | line 2, col 6"),
+        (b"\x13", "/tmp/notes | line 2, col 6 | Wrote 12 bytes"),
+    ])
+    check_external(guest, "cat /tmp/notes", ["hello", "world"], 0, seen)
+    # Cursor keys on an existing file: Down, End, type; Up, Home, Delete, type.
+    edit_session("/tmp/notes", "/tmp/notes | line 1, col 1", [
+        (b"\x1b[B\x1b[F!", "/tmp/notes [modified] | line 2, col 7"),
+        (b"\x1b[A\x1b[H\x1b[3~H", "/tmp/notes [modified] | line 1, col 2"),
+        (b"\x13", "Wrote 13 bytes"),
+    ])
+    check_external(guest, "cat /tmp/notes", ["Hello", "world!"], 0, seen)
+    # Ctrl-Q with unsaved changes warns first; the second Ctrl-Q discards.
+    edit_session("/tmp/notes", "/tmp/notes | line 1, col 1", [
+        (b"x", "/tmp/notes [modified] | line 1, col 2"),
+        (b"\x11", "Unsaved: Ctrl-Q again to discard"),
+    ])
+    check_external(guest, "cat /tmp/notes", ["Hello", "world!"], 0, seen)
+    # Saving a read-only file reports the kernel's error on the status line.
+    edit_session("/etc/motd", "/etc/motd | line 1, col 1", [
+        (b"\x13", "Save failed: Read-only file system"),
+    ])
+    check_external(guest, "edit /tmp", ["edit: /tmp: Is a directory"], 1, seen)
+    check_external(guest, "edit /tmp/notes < /etc/motd",
+                   ["edit: standard input is not a terminal"], 1, seen)
+    check_external(guest, "rm /tmp/notes", [], 0, seen)
+    # Text buffer, screen buffer and stack come from brk: all returned at exit.
+    expect(guest.reaps[-1][1] == base_pages and guest.heap[-1] == base_heap,
+           f"editor sessions must return every page and heap byte: "
+           f"{base_pages}/{base_heap} before, {guest.reaps[-1][1]}/{guest.heap[-1]} after")
 
     step("redirection and syntax errors are reported before anything runs")
     check_refused(guest, "echo data > /etc/x", ["vish: /etc/x: Read-only file system"])
@@ -472,6 +555,9 @@ def scenario(guest: Guest, log):
         f"max {max(warm_heap)}, last {warm_heap[-1]}")
     expect(max(warm_heap) == min(warm_heap),
            f"kernel heap drifts across identical cycles (leak?): {min(warm_heap)}..{max(warm_heap)}")
+
+    # Output checks are only meaningful if the kernel sent every byte.
+    expect(guest.dropped == 0, f"kernel serial output dropped {guest.dropped} bytes")
 
     step("shell exit and VIBIT respawn")
     start = len(guest.text)
@@ -576,6 +662,7 @@ def main() -> int:
         log(f"PASS ({args.accel}): {launched} external commands")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
+        log(f"          serial bytes dropped by the kernel so far: {guest.dropped}")
     finally:
         guest.stop()
         log_path.parent.mkdir(parents=True, exist_ok=True)

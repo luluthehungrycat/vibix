@@ -578,6 +578,7 @@ pub unsafe fn vfs_init() {
     crate::syscall::register(31, sys_unlink);
     crate::syscall::register(32, sys_mkdir);
     crate::syscall::register(33, sys_rmdir);
+    crate::syscall::register(34, sys_ioctl);
 }
 
 //==============================================================================
@@ -1214,6 +1215,40 @@ fn sys_tcgetattr(fd: u64, arg: u64, _arg3: u64, _arg4: u64) -> u64 {
         let rc = crate::vfs::tty::tty_ioctl(vn, 0x5401, arg);
         // rc is already a negative errno.
         if rc < 0 { (rc as i64) as u64 } else { 0 }
+    }
+}
+
+//==============================================================================
+// ioctl(34) — device control on an open descriptor
+//==============================================================================
+
+/// Pass `request` and `arg` to the vnode's ioctl operation. Descriptors whose
+/// vnode has none (files, directories, pipes) get -ENOTTY. The operation
+/// validates `arg` itself, because only it knows how many bytes it touches.
+fn sys_ioctl(fd: u64, request: u64, arg: u64, _arg4: u64) -> u64 {
+    unsafe {
+        if fd >= MAX_FDS as u64 {
+            return (-EBADF as i64) as u64;
+        }
+        let fd_entry = crate::process::process_mut(crate::process::current_pid()).fd_table.fds[fd as usize];
+        if fd_entry < 0 {
+            return (-EBADF as i64) as u64;
+        }
+        let of = match open_file::oft_get(fd_entry as usize) {
+            Some(of) => of,
+            None => return (-EBADF as i64) as u64,
+        };
+        let vn = match of.vnode.as_mut() {
+            Some(v) => *v as *mut Vnode,
+            None => return (-ENOTTY as i64) as u64,
+        };
+        match (*vn).ops.as_ref().and_then(|ops| ops.ioctl) {
+            Some(ioctl) => {
+                let rc = ioctl(vn, request, arg);
+                if rc < 0 { (rc as i64) as u64 } else { rc as u64 }
+            }
+            None => (-ENOTTY as i64) as u64,
+        }
     }
 }
 

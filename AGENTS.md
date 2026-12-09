@@ -155,7 +155,7 @@ When building with `INIT=vibit`:
 - `bin/vish` = NASM flat binary shell (from `../vish/vish.bin`)
 - `bin/vish_rust` = Rust ELF shell (from `../vish/target/.../vibix`, experimental)
 - The end-to-end image with the Rust shell and GVIBU commands
-  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm`, `ls`, `mkdir`, `rmdir` from
+  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm`, `ls`, `mkdir`, `rmdir`, `edit` from
   `../gvibu/vibix-lib/`) is built by `integration/build.py` from
   `integration/manifest.json`, not by `INIT=vibit`.
 

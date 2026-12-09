@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-08 (evening): full-screen editor, ioctl
+
+### Kernel
+- **`ioctl` (34)** (`vfs/mod.rs`): passes a request to the descriptor's vnode ioctl operation
+  (`-ENOTTY` when there is none). Userspace can now read the terminal's `TIOCGWINSZ` (fixed
+  80x25), which existed in `tty_ioctl` but had no syscall.
+
+- **Serial drop counter** (`serial.rs`): `putchar` gives up after a busy-wait timeout; the bytes
+  it drops are now counted and printed in the reap line
+  (`..., h heap bytes free, d serial bytes dropped`).
+
+### Integration
+- **Harness fix — intermittent TCG failure** of `echo one two three | cat | wc -w` (2 of 16 TCG
+  runs: output `    3`, then no output). Not a guest bug: the serial log shows `wc` printed
+  `      3`, but the shell reaped the finished stages while `wc` was still writing, and the
+  kernel's reap line landed inside `wc`'s line — between two of its one-byte padding writes the
+  first time, before its newline the second. The harness dropped whole lines containing kernel
+  lines. `output_lines` now cuts kernel lines out of the byte stream before splitting. The
+  first suspicion, bytes lost to `putchar`'s timeout, was ruled out with the new counter (0 in
+  the failing run); the acceptance run now requires it to stay 0.
+- `manifest.json`: `edit`. `acceptance.py`: editor step — a new file typed and saved, cursor-key
+  edits of an existing file (Down, End, Up, Home, Delete), the unsaved-quit warning, a save to
+  read-only `/etc/motd` failing with the kernel's error on the status line, errors for a
+  directory, no argument and a non-terminal stdin, the status line on row 25, and every page and
+  heap byte returned after the sessions (`SCREEN_CONTROL` strips private-mode sequences).
+- Docs: `SYSCALL.md` 2.5 (ioctl; the memory layout section described a two-page image and a brk
+  start of 0x2010000 — it now matches the loader: image pages, one stack page after them, brk
+  from 0x5000000, `.bss` not loaded, user page faults halt). `ROADMAP.md`, `AGENTS.md`,
+  `integration/README.md`.
+
+### Cross-repo dependencies
+gvibu `claude/edit` (`edit`, `.bss` linked into the flat file, 64 KiB `brk` stack in `_start`,
+termios/ioctl/`open_truncate` wrappers). vish and vibit unchanged.
+
+### Test results
+From committed, clean trees (vibix `ec881b5` on `claude/editor`, vibit `fefff50`, vish `65a7c8e`,
+gvibu `e4f8a41`; initramfs sha256 `ed5fd2c33eb7…`, kernel `70a41590b661…`):
+- Acceptance, KVM 3/3 PASS and TCG 8/8 PASS: 203 external commands each; free pages 64636 and
+  heap 1046632 bytes free after every one of the 100 cycles; 0 serial bytes dropped.
+- Negative control: with syscall 34 unregistered the editor falls back to 24 rows and the
+  row-25 status check fails.
+- `make test`, `test_vibit`, `test_exec_argv_env`, `test_tty_sigint`, `test_elf_rollback`,
+  `test_vibit_rust_shell`, `test_vibit_rust`: PASS. gvibu: 35 host tests (10 for `edit`).
+
 ## 2026-12-08 (later): heap leak, tmpfs directories, ls, raw tty and line editing
 
 ### Kernel
