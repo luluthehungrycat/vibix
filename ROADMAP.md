@@ -167,7 +167,10 @@ alarm, syslog, times, uname, uptime
   60000-byte file (indirect block) and checks errors; boot 2 finds them intact after the
   power-off, rewrites one and removes the rest; boot 3 finds the rewrite and every removed
   block and inode free again (kernel mount line). A host-side read of the image after boots 1
-  and 2 must agree. Negative controls: boot-2 checks against a fresh image fail; without a
+  and 2 must agree, and `vbfs.py check` must find no leak, orphan or damage after every boot.
+- Mount check (`check_and_repair`): images with a block shared by two files, an inode with two
+  names, or pointers outside the data area are refused; power-loss leftovers are repaired or
+  reported. Three damaged copies of boot 1's disk are booted in every acceptance run. Negative controls: boot-2 checks against a fresh image fail; without a
   disk or with an unformatted one `/data` is read-only and the image is left untouched.
 
 ### Tests
@@ -199,7 +202,7 @@ alarm, syslog, times, uname, uptime
 3. ~~**Minimal editor**~~ — done 2026-12-08: GVIBU `edit` (see "Full-screen editor" above).
    Still missing: `c_cc`/VMIN/VTIME, a real window size (fixed 80x25), search, undo.
 4. ~~**Persistent block storage**~~ — first slice done 2026-12-09: ATA PIO + VBFS at `/data`
-   (see "Milestone 4" above). Still missing: `rename`, a consistency checker or journal,
+   (see "Milestone 4" above). Still missing: `rename`, a journal,
    virtio-blk, a guest-side `mkfs`, more than 126 files, booting the root file system from disk.
 5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08); job
    control basics and `PATH` utilities remain.

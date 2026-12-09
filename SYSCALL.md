@@ -784,8 +784,15 @@ superblock; the boot log says `VIBIX: /data: VBFS on ata0, <n> blocks of
 4 243 456 bytes per file (`-EFBIG`), the disk size (`-ENOSPC`). Writes are
 write-through: when a call that changed `/data` returns, its data and
 metadata are on the disk and the drive cache is flushed. A directory keeps
-its blocks when entries are removed. There is no journal or consistency
-check: a power loss during a call can lose that call's data or leak blocks.
+its blocks when entries are removed. There is no journal: a power loss
+during a call can lose that call's data or leak blocks. Mounting checks the
+disk first: an image in which two files share a block, an inode has two
+names, or a pointer leaves the data area is not mounted (`VIBIX: /data: not
+mounted: inconsistent: ...`), since using it would mix data between files.
+What a power loss can leave is repaired (a used block marked free is marked
+used, an entry naming a freed inode is removed) or kept (orphan inodes,
+leaked blocks), and reported in
+`VIBIX: /data: check repaired <m> block marks and <e> stale entries; <o> orphan inodes, <l> leaked blocks kept`.
 
 **Arguments:**
 - `rdi` = `path`: Path string; a relative path is resolved against the

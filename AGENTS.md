@@ -161,7 +161,10 @@ valid. Write-through: every mutating operation ends with `sync_meta()`
 sectors: under KVM each 16-bit PIO word is a port access, and whole-block
 writes made `yes | head -n 30000 > /data/big` take 4 s instead of 1 s.
 `integration/vbfs.py` formats and reads images on the host; keep it in step
-with the format comment at the top of `diskfs.rs`.
+with the format comment at the top of `diskfs.rs`. The allocator trusts the
+bitmap, so `check_and_repair` runs at every mount and refuses images whose
+blocks or names are shared (they would mix data between files); `vbfs.py
+check` is the same check, read-only. Keep the two in step as well.
 
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:

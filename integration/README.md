@@ -51,8 +51,16 @@ python3 integration/acceptance.py --accel kvm
   rewrite and the kernel's mount line must report every removed block and
   inode free again. After boots 1 and 2 the host reads the image with
   `vbfs.py` and must see the same tree and free counts (a check that kernel
-  and host tool agree on the format; the pass/fail evidence is the guest's).
-  Serial logs of boots 2 and 3: `out/serial-<accel>-boot2.log`, `-boot3.log`.
+  and host tool agree on the format; the pass/fail evidence is the guest's),
+  and `vbfs.py check` must find the image fully clean after every boot.
+- Damaged disks: three copies of boot 1's disk are damaged on purpose and
+  booted (`out/disk-<accel>-{shared,unmarked,stale}.img`). A block shared by
+  two files must make the kernel refuse the mount (`/data` read-only); a used
+  block marked free must be re-marked (a new file must not take it); an entry
+  naming a freed inode must be removed. The kernel's check line must report
+  exactly that repair, and the repaired images must check clean on the host.
+  Serial logs: `out/serial-<accel>.log` for boot 1, then `-run2.log` ...
+  `-run6.log` for the three damaged-disk boots and boots 2 and 3, in that order.
 - `vbfs.py mkfs|ls|tree|cat|df IMAGE` is also the tool for looking at a disk
   by hand; `make run DISK=path/to/image` boots the kernel with one attached.
 

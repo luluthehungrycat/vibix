@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-09 (evening): VBFS mount check; shell double-echo race
+
+### Kernel
+- **Mount check** (`diskfs.rs` `check_and_repair`), prompted by an automated security review:
+  the allocator trusts the bitmap, so on a crafted or damaged image two files could share a
+  block, or a file's block could be handed to a new file, exposing one file's data through
+  another. Mounting now refuses images with a block referenced twice, an inode named by more
+  than one entry (or the root named at all), a pointer outside the data area, an unknown file
+  type or an impossible size. It repairs what a power loss can leave (a referenced block marked
+  free is re-marked; an entry naming a freed inode is removed) and reports orphan inodes and
+  leaked blocks on a second boot line. Hard links do not exist in VBFS, so no link count.
+
+### VISH (branch `claude/prompt-after-raw`)
+- The shell printed its prompt before switching the terminal to raw mode. A line typed as
+  soon as the prompt appeared was echoed by the cooked tty and again by the line editor; seen
+  once as `'cat /data/notes' was echoed twice` in boot 2 of the acceptance run, whose first
+  commands follow the boot closely. The prompt now follows `raw()`.
+
+### Integration
+- `vbfs.py check`: the same check, read-only. The acceptance run requires every image to
+  check fully clean (no damage, leak or orphan) after boots 1, 2 and 3.
+- Three damaged copies of boot 1's disk are booted every run: a shared block (mount refused,
+  `/data` read-only), a used block marked free (re-marked; a new file must not take it; the
+  old file keeps its text), an entry naming a freed inode (removed). Negative control: with
+  the check call removed, the run fails at the shared-block image.
+
 ## 2026-12-09 (later): milestone 4 — persistent storage at /data
 
 ### Kernel
