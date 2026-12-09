@@ -26,6 +26,12 @@ pub const V_DIR:  u16 = 0o040000;
 pub const V_FILE: u16 = 0o100000;
 pub const V_CHR:  u16 = 0o020000;
 
+/// `d_type` for a vnode mode: DT_CHR 2, DT_DIR 4, DT_REG 8 (the file-type
+/// bits shifted down, as on UNIX).
+pub const fn dtype(mode: u16) -> u8 {
+    (mode >> 12) as u8
+}
+
 //==============================================================================
 // Open flags
 //==============================================================================
@@ -76,6 +82,8 @@ pub const EPIPE:   i32 = 32;
 pub const EEXIST:  i32 = 17;
 pub const EFBIG:   i32 = 27;
 pub const ENOSPC:  i32 = 28;
+pub const EBUSY:   i32 = 16;
+pub const ENOTEMPTY: i32 = 39;
 
 //==============================================================================
 // Vnode operation function-pointer types
@@ -568,6 +576,8 @@ pub unsafe fn vfs_init() {
     crate::syscall::register(26, sys_tcsetattr);
     crate::syscall::register(27, sys_getcwd);
     crate::syscall::register(31, sys_unlink);
+    crate::syscall::register(32, sys_mkdir);
+    crate::syscall::register(33, sys_rmdir);
 }
 
 //==============================================================================
@@ -813,8 +823,10 @@ fn sys_getdents(fd: u64, dirent: u64, count: u64, _arg4: u64) -> u64 {
             None => return (-ENOTTY as i64) as u64,
         };
 
+        // The description's offset counts entries already returned, so
+        // repeated calls continue the listing and finally return 0.
         let mut entries_written: u64 = 0;
-        let mut index: u32 = 0;
+        let mut index: u32 = (*of_ptr).offset as u32;
         let mut dirent_ptr = dirent as *mut u8;
 
         while entries_written < count {
@@ -836,6 +848,7 @@ fn sys_getdents(fd: u64, dirent: u64, count: u64, _arg4: u64) -> u64 {
             index = index.wrapping_add(1);
             entries_written += 1;
         }
+        (*of_ptr).offset = index as u64;
         entries_written
     }
 }
@@ -1036,6 +1049,82 @@ fn sys_unlink(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
 }
 
 //==============================================================================
+// mkdir(32) / rmdir(33) — create and remove directories (tmpfs only)
+//==============================================================================
+
+/// Copy a user path and make it absolute and canonical.
+unsafe fn user_path_canonical(path: u64) -> Result<([u8; PATH_MAX], usize), i32> {
+    let buf = cstr_from_user(path as *const u8, PATH_MAX)?;
+    let path_len = buf.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
+    let (abs_buf, abs_len) = current_absolute(&buf[..path_len])?;
+    normalize_path(&abs_buf[..abs_len])
+}
+
+fn sys_mkdir(path: u64, _mode: u64, _arg3: u64, _arg4: u64) -> u64 {
+    unsafe {
+        let (canon, len) = match user_path_canonical(path) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let abs = &canon[..len];
+        if vfs_resolve(abs).is_ok() {
+            return (-EEXIST as i64) as u64;
+        }
+        let (parent, name) = match split_parent(abs) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let dir = match vfs_resolve(parent) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
+        if dir.mode & V_DIR != V_DIR {
+            return (-ENOTDIR as i64) as u64;
+        }
+        if dir.fs_type != FsType::TmpFS {
+            return (-EROFS as i64) as u64;
+        }
+        match crate::vfs::tmpfs::tmpfs_mkdir(dir, name) {
+            Ok(_) => 0,
+            Err(e) => (-e as i64) as u64,
+        }
+    }
+}
+
+fn sys_rmdir(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
+    unsafe {
+        let (canon, len) = match user_path_canonical(path) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let abs = &canon[..len];
+        let target = match vfs_resolve(abs) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
+        if target.mode & V_DIR != V_DIR {
+            return (-ENOTDIR as i64) as u64;
+        }
+        // "/" and mount points such as /tmp itself cannot be removed.
+        if abs == b"/" || crate::vfs::mount::mount_find(abs).is_some() {
+            return (-EBUSY as i64) as u64;
+        }
+        if target.fs_type != FsType::TmpFS {
+            return (-EROFS as i64) as u64;
+        }
+        let (parent, name) = match split_parent(abs) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let dir = match vfs_resolve(parent) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
+        (crate::vfs::tmpfs::tmpfs_rmdir(dir, name) as i64) as u64
+    }
+}
+
+//==============================================================================
 // getcwd(27) — get current working directory
 //==============================================================================
 
@@ -1123,7 +1212,8 @@ fn sys_tcgetattr(fd: u64, arg: u64, _arg3: u64, _arg4: u64) -> u64 {
         }
         // Delegate to the TTY ioctl handler (TCGETS = 0x5401)
         let rc = crate::vfs::tty::tty_ioctl(vn, 0x5401, arg);
-        if rc < 0 { (-rc as i64) as u64 } else { 0 }
+        // rc is already a negative errno.
+        if rc < 0 { (rc as i64) as u64 } else { 0 }
     }
 }
 
@@ -1155,6 +1245,7 @@ fn sys_tcsetattr(fd: u64, arg: u64, _arg3: u64, _arg4: u64) -> u64 {
         }
         // Delegate to TTY ioctl (TCSETS = 0x5402)
         let rc = crate::vfs::tty::tty_ioctl(vn, 0x5402, arg);
-        if rc < 0 { (-rc as i64) as u64 } else { 0 }
+        // rc is already a negative errno.
+        if rc < 0 { (rc as i64) as u64 } else { 0 }
     }
 }

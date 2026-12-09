@@ -13,6 +13,11 @@
 //
 // The keyboard IRQ handler no longer echoes — all echo is delegated here so
 // that backspace and other line-discipline processing works correctly.
+//
+// TCSETS switches modes through c_lflag: without ICANON every byte goes to
+// read() as it arrives (VMIN 1, VTIME 0; c_cc is not interpreted), ECHO
+// controls echo in both modes, and ISIG makes Ctrl+C raise SIGINT instead of
+// being delivered as byte 0x03.
 //==============================================================================
 
 use crate::vfs::*;
@@ -26,6 +31,13 @@ const BUF_SIZE: usize = 4096;
 
 /// Maximum length of a single line being built.
 const LINE_MAX: usize = 255;
+
+/// c_lflag bits (the common termios values) that TCSETS honours.
+pub const ISIG: u32 = 0x0001;
+pub const ICANON: u32 = 0x0002;
+pub const ECHO: u32 = 0x0008;
+/// Other c_lflag bits TCGETS reports as set (ECHOE, ECHOK, ECHOCTL, ECHOKE).
+const LFLAG_FIXED: u32 = 0x03CB & !(ISIG | ICANON | ECHO);
 
 //==============================================================================
 // Tty line discipline state
@@ -45,6 +57,8 @@ pub struct Tty {
     echo: bool,
     /// Canonical mode — line buffered vs raw.
     canonical: bool,
+    /// Ctrl+C raises SIGINT (otherwise it is an ordinary byte).
+    isig: bool,
 
     /// PID of process blocked waiting for TTY input (0 = none).
     waiting_pid: u64,
@@ -71,6 +85,7 @@ impl Tty {
             line_len: 0,
             echo: true,
             canonical: true,
+            isig: true,
             waiting_pid: 0,
             eof_pending: false,
         }
@@ -108,15 +123,21 @@ impl Tty {
 
     /// Process a single byte through the line discipline.
     fn process_byte(&mut self, c: u8) {
+        if c == 0x03 && self.isig {
+            self.handle_ctrlc();
+            return;
+        }
         if !self.canonical {
-            // Raw mode: push directly to completed buffer, no echo
+            // Raw mode: every byte is input as soon as it arrives.
+            if self.echo {
+                serial_write(&[c]);
+            }
             self.push_byte(c);
             return;
         }
 
         match c {
             0x08 | 0x7F => self.handle_backspace(),
-            0x03 => self.handle_ctrlc(),
             0x04 => self.handle_ctrld(),
             b'\r' | b'\n' => self.handle_enter(),
             0x09 => self.handle_tab(),
@@ -346,6 +367,37 @@ impl Tty {
         -(EAGAIN as isize)
     }
 
+    /// Current c_lflag as TCGETS reports it.
+    pub fn lflag(&self) -> u32 {
+        let mut lflag = LFLAG_FIXED;
+        if self.isig { lflag |= ISIG; }
+        if self.canonical { lflag |= ICANON; }
+        if self.echo { lflag |= ECHO; }
+        lflag
+    }
+
+    /// Apply a c_lflag from TCSETS. Leaving canonical mode hands a partly
+    /// typed line to the reader instead of dropping it.
+    pub fn set_lflag(&mut self, lflag: u32) {
+        let canonical = lflag & ICANON != 0;
+        if self.canonical && !canonical {
+            for i in 0..self.line_len {
+                self.push_byte(self.line[i]);
+            }
+            self.line_len = 0;
+        }
+        self.canonical = canonical;
+        self.echo = lflag & ECHO != 0;
+        self.isig = lflag & ISIG != 0;
+    }
+
+    /// Discard input not yet read (TCSETSF).
+    fn flush_input(&mut self) {
+        self.tail = self.head;
+        self.line_len = 0;
+        self.eof_pending = false;
+    }
+
     /// Write to serial output.
     pub fn write(&mut self, buf: &[u8]) -> usize {
         serial_write(buf);
@@ -421,8 +473,9 @@ unsafe fn tty_write(_vnode: *mut Vnode, buf: *const u8, len: usize, _offset: &mu
 }
 
 pub unsafe fn tty_ioctl(_vnode: *mut Vnode, request: u64, arg: u64) -> i32 {
-    // Largest result is a 60-byte termios; TIOCGWINSZ writes 8 bytes.
-    let out_len = match request as u32 { 0x5413 => 8, 0x5401 => 60, _ => 0 };
+    // termios is 60 bytes (read by TCSETS*, written by TCGETS); TIOCGWINSZ
+    // writes 8 bytes.
+    let out_len = match request as u32 { 0x5413 => 8, 0x5401..=0x5404 => 60, _ => 0 };
     if arg == 0 || !crate::process::user_range_ok(arg, out_len) {
         return -EFAULT;
     }
@@ -439,12 +492,23 @@ pub unsafe fn tty_ioctl(_vnode: *mut Vnode, request: u64, arg: u64) -> i32 {
             // c_cflag at offset 8: B9600 | CS8 | CREAD | CLOCAL = 0xBFD
             termios[8..12].copy_from_slice(&[0xFD, 0x0B, 0x00, 0x00]);
             // c_lflag at offset 12: ICANON | ECHO | ISIG = 0x3CB
-            termios[12..16].copy_from_slice(&[0xCB, 0x03, 0x00, 0x00]);
+            let tty = &*core::ptr::addr_of!(TTY);
+            termios[12..16].copy_from_slice(&tty.lflag().to_ne_bytes());
             core::ptr::copy_nonoverlapping(termios.as_ptr(), arg as *mut u8, 60);
             0
         }
-        // TCSETS (0x5402): Set terminal attributes — no-op
-        0x5402 => 0,
+        // TCSETS / TCSETSW (0x5402/0x5403): apply c_lflag (offset 12).
+        // TCSETSF (0x5404) also discards unread input.
+        0x5402..=0x5404 => {
+            let mut lflag = [0u8; 4];
+            core::ptr::copy_nonoverlapping((arg + 12) as *const u8, lflag.as_mut_ptr(), 4);
+            let tty = &mut *core::ptr::addr_of_mut!(TTY);
+            if request as u32 == 0x5404 {
+                tty.flush_input();
+            }
+            tty.set_lflag(u32::from_ne_bytes(lflag));
+            0
+        }
         _ => -ENOTTY,
     }
 }

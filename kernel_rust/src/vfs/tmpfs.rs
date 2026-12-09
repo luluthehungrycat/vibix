@@ -1,17 +1,22 @@
 //==============================================================================
 // vfs/tmpfs.rs — Writable in-memory file system mounted at /tmp
 //
-// A single flat directory of regular files. File contents live in PMM pages
+// A tree of directories and regular files. File contents live in PMM pages
 // (one page array per file), so the pages a file uses are visible in the
 // PMM free-page count and return to it when the file is truncated or its
 // last reference goes away.
 //
-// Lifetime: a file is freed when it is both unlinked (no name) and closed
+// Lifetime: a node is freed when it is both unlinked (no name) and closed
 // (no open file description references it), so a process can keep reading
-// a file another process removed — the usual UNIX rule.
+// a file another process removed — the usual UNIX rule. A directory can only
+// be removed when empty.
+//
+// Every node (file or directory) records its parent: a slot index, or
+// ROOT_PARENT for /tmp itself. Inode numbers encode the slot
+// (TMPFS_INO_BASE + 1 + slot), so a directory vnode identifies its children.
 //
 // Limits (all checked, never silently exceeded):
-//   TMPFS_MAX_FILES      files in /tmp                         -> ENOSPC
+//   TMPFS_MAX_FILES      files and directories in /tmp         -> ENOSPC
 //   TMPFS_NAME_MAX       bytes per file name                   -> ENAMETOOLONG
 //   TMPFS_FILE_PAGES     pages per file (256 KiB)              -> EFBIG
 //   TMPFS_QUOTA_PAGES    pages for all files together (2 MiB)  -> ENOSPC
@@ -38,6 +43,8 @@ const PAGE: usize = crate::pmm::PMM_PAGE_SIZE;
 const IDENTITY_LIMIT: usize = 0x0200_0000;
 /// Inode numbers: root is TMPFS_INO_BASE, files follow.
 const TMPFS_INO_BASE: u64 = 0x100;
+/// Parent id of entries directly in /tmp.
+const ROOT_PARENT: usize = usize::MAX;
 
 //==============================================================================
 // Node table
@@ -46,8 +53,11 @@ const TMPFS_INO_BASE: u64 = 0x100;
 struct TmpNode {
     /// Slot holds a file (named, open, or both).
     used: bool,
-    /// The file has a name in /tmp.
+    /// The node has a name in its parent directory.
     linked: bool,
+    is_dir: bool,
+    /// Slot of the parent directory, or ROOT_PARENT.
+    parent: usize,
     /// Open file descriptions referring to this file.
     opens: u32,
     name: [u8; TMPFS_NAME_MAX + 1],
@@ -60,6 +70,8 @@ struct TmpNode {
 const EMPTY_NODE: TmpNode = TmpNode {
     used: false,
     linked: false,
+    is_dir: false,
+    parent: ROOT_PARENT,
     opens: 0,
     name: [0; TMPFS_NAME_MAX + 1],
     name_len: 0,
@@ -159,8 +171,35 @@ unsafe fn release_if_unused(node: &mut TmpNode) {
 // Directory operations
 //==============================================================================
 
-unsafe fn tmpfs_dir_open(_vnode: *mut Vnode, _flags: u32, _mode: u32) -> i32 { 0 }
-unsafe fn tmpfs_dir_close(_vnode: *mut Vnode) -> i32 { 0 }
+/// /tmp itself has no node (`data` is null); subdirectories count opens like
+/// files so a removed directory that is still open stays valid.
+unsafe fn tmpfs_dir_open(vnode: *mut Vnode, _flags: u32, _mode: u32) -> i32 {
+    if !(*vnode).data.is_null() {
+        node_of(vnode).opens += 1;
+    }
+    0
+}
+
+unsafe fn tmpfs_dir_close(vnode: *mut Vnode) -> i32 {
+    if !(*vnode).data.is_null() {
+        let node = node_of(vnode);
+        node.opens = node.opens.saturating_sub(1);
+        release_if_unused(node);
+    }
+    0
+}
+
+/// Parent id that the children of directory `dir` record.
+fn dir_id(dir: &Vnode) -> Result<usize, i32> {
+    if dir.fs_type != FsType::TmpFS || dir.mode & V_DIR != V_DIR {
+        return Err(ENOTDIR);
+    }
+    if dir.ino == TMPFS_INO_BASE {
+        Ok(ROOT_PARENT)
+    } else {
+        Ok((dir.ino - TMPFS_INO_BASE - 1) as usize)
+    }
+}
 
 fn fill_dirent(de: &mut Dirent, ino: u64, kind: u16, name: &[u8]) {
     de.d_ino = ino;
@@ -174,23 +213,25 @@ fn fill_dirent(de: &mut Dirent, ino: u64, kind: u16, name: &[u8]) {
     }
 }
 
-/// Entry `index`: 0 = ".", 1 = "..", then each linked file in slot order.
+/// Entry `index`: 0 = ".", 1 = "..", then each linked child in slot order.
 #[allow(static_mut_refs)]
-unsafe fn tmpfs_readdir(_vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> i32 {
+unsafe fn tmpfs_readdir(vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> i32 {
     if dirent.is_null() {
         return -EFAULT;
     }
+    let Ok(id) = dir_id(&*vnode) else { return -ENOTDIR };
     let de = &mut *dirent;
     match index {
-        0 => { fill_dirent(de, TMPFS_INO_BASE, V_DIR, b"."); return 1; }
+        0 => { fill_dirent(de, (*vnode).ino, V_DIR, b"."); return 1; }
         1 => { fill_dirent(de, 0, V_DIR, b".."); return 1; }
         _ => {}
     }
     let mut want = (index - 2) as usize;
     for node in NODES.iter() {
-        if node.used && node.linked {
+        if node.used && node.linked && node.parent == id {
             if want == 0 {
-                fill_dirent(de, node.vnode.ino, V_FILE, &node.name[..node.name_len]);
+                let kind = if node.is_dir { V_DIR } else { V_FILE };
+                fill_dirent(de, node.vnode.ino, kind, &node.name[..node.name_len]);
                 return 1;
             }
             want -= 1;
@@ -199,26 +240,31 @@ unsafe fn tmpfs_readdir(_vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
     0
 }
 
-/// Find a linked file by name in /tmp.
+/// Find a linked entry by name in directory `dir`.
 #[allow(static_mut_refs)]
 pub unsafe fn tmpfs_lookup(dir: &Vnode, name: &[u8]) -> Result<&'static mut Vnode, i32> {
-    if dir.ino != TMPFS_INO_BASE {
-        return Err(ENOTDIR);
-    }
+    let id = dir_id(dir)?;
     for node in NODES.iter_mut() {
-        if node.used && node.linked && &node.name[..node.name_len] == name {
+        if node.used && node.linked && node.parent == id && &node.name[..node.name_len] == name {
             return Ok(&mut node.vnode);
         }
     }
     Err(ENOENT)
 }
 
-/// Create an empty regular file `name` in /tmp.
-#[allow(static_mut_refs)]
+/// Create an empty regular file `name` in directory `dir`.
 pub unsafe fn tmpfs_create(dir: &Vnode, name: &[u8]) -> Result<&'static mut Vnode, i32> {
-    if dir.ino != TMPFS_INO_BASE {
-        return Err(ENOTDIR);
-    }
+    new_node(dir, name, false)
+}
+
+/// Create an empty directory `name` in directory `dir`.
+pub unsafe fn tmpfs_mkdir(dir: &Vnode, name: &[u8]) -> Result<&'static mut Vnode, i32> {
+    new_node(dir, name, true)
+}
+
+#[allow(static_mut_refs)]
+unsafe fn new_node(dir: &Vnode, name: &[u8], is_dir: bool) -> Result<&'static mut Vnode, i32> {
+    let parent = dir_id(dir)?;
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(EINVAL);
     }
@@ -232,14 +278,16 @@ pub unsafe fn tmpfs_create(dir: &Vnode, name: &[u8]) -> Result<&'static mut Vnod
     let node = &mut NODES[slot];
     node.used = true;
     node.linked = true;
+    node.is_dir = is_dir;
+    node.parent = parent;
     node.opens = 0;
     node.name[..name.len()].copy_from_slice(name);
     node.name_len = name.len();
     node.pages = [0; TMPFS_FILE_PAGES];
     let node_ptr = node as *mut TmpNode as *mut ();
     node.vnode = Vnode {
-        ops: ptr::addr_of!(TMPFS_FILE_OPS),
-        mode: V_FILE | 0o644,
+        ops: if is_dir { ptr::addr_of!(TMPFS_DIR_OPS) } else { ptr::addr_of!(TMPFS_FILE_OPS) },
+        mode: if is_dir { V_DIR | 0o755 } else { V_FILE | 0o644 },
         ino: TMPFS_INO_BASE + 1 + slot as u64,
         size: 0,
         fs_type: FsType::TmpFS,
@@ -249,13 +297,36 @@ pub unsafe fn tmpfs_create(dir: &Vnode, name: &[u8]) -> Result<&'static mut Vnod
     Ok(&mut node.vnode)
 }
 
-/// Remove the name `name` from /tmp. The data stays until the last close.
+/// Remove the file name `name` from `dir`. The data stays until the last close.
 pub unsafe fn tmpfs_unlink(dir: &Vnode, name: &[u8]) -> i32 {
     let vnode = match tmpfs_lookup(dir, name) {
         Ok(vn) => vn,
         Err(e) => return -e,
     };
     let node = node_of(vnode);
+    if node.is_dir {
+        return -EISDIR;
+    }
+    node.linked = false;
+    release_if_unused(node);
+    0
+}
+
+/// Remove the empty directory `name` from `dir`.
+#[allow(static_mut_refs)]
+pub unsafe fn tmpfs_rmdir(dir: &Vnode, name: &[u8]) -> i32 {
+    let vnode = match tmpfs_lookup(dir, name) {
+        Ok(vn) => vn,
+        Err(e) => return -e,
+    };
+    let node = node_of(vnode);
+    if !node.is_dir {
+        return -ENOTDIR;
+    }
+    let slot = (node.vnode.ino - TMPFS_INO_BASE - 1) as usize;
+    if NODES.iter().any(|n| n.used && n.linked && n.parent == slot) {
+        return -ENOTEMPTY;
+    }
     node.linked = false;
     release_if_unused(node);
     0

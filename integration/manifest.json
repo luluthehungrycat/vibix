@@ -39,7 +39,10 @@
     {"path": "bin/wc", "artifact": "gvibu"},
     {"path": "bin/head", "artifact": "gvibu"},
     {"path": "bin/yes", "artifact": "gvibu"},
-    {"path": "bin/rm", "artifact": "gvibu"}
+    {"path": "bin/rm", "artifact": "gvibu"},
+    {"path": "bin/ls", "artifact": "gvibu"},
+    {"path": "bin/mkdir", "artifact": "gvibu"},
+    {"path": "bin/rmdir", "artifact": "gvibu"}
   ],
   "files": [
     {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}

@@ -61,7 +61,7 @@ unsafe fn rootfs_readdir(vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
         de.d_ino = ino;
         de.d_off = 0;
         de.d_reclen = core::mem::size_of::<Dirent>() as u16;
-        de.d_type = V_DIR as u8;
+        de.d_type = dtype(V_DIR);
         let name = b".\0";
         let mut i = 0usize;
         while i < name.len() && i < 256 { de.d_name[i] = name[i]; i += 1; }
@@ -73,7 +73,7 @@ unsafe fn rootfs_readdir(vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
         de.d_ino = 0;
         de.d_off = 0;
         de.d_reclen = core::mem::size_of::<Dirent>() as u16;
-        de.d_type = V_DIR as u8;
+        de.d_type = dtype(V_DIR);
         let name = b"..\0";
         let mut i = 0usize;
         while i < name.len() && i < 256 { de.d_name[i] = name[i]; i += 1; }
@@ -95,11 +95,34 @@ unsafe fn rootfs_readdir(vnode: *mut Vnode, dirent: *mut Dirent, index: u32) -> 
         de.d_ino = child_ino;
         de.d_off = 0;
         de.d_reclen = core::mem::size_of::<Dirent>() as u16;
-        de.d_type = child_mode as u8;
+        de.d_type = dtype(child_mode);
         let mut i = 0usize;
         while i < child_name.len() && i < 256 { de.d_name[i] = child_name[i]; i += 1; }
         while i < 256 { de.d_name[i] = 0; i += 1; }
         return 1;
+    }
+
+    // /sbin, /bin, /etc: list the initramfs entries below that prefix.
+    if !(*vnode).data.is_null() {
+        let prefix_ptr = (*vnode).data as *const u8;
+        let mut len = 0usize;
+        while *prefix_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let prefix = core::slice::from_raw_parts(prefix_ptr, len);
+        if let Some((name, is_dir)) = initramfs::initramfs_child(prefix, (index - 2) as usize) {
+            let de = &mut *dirent;
+            de.d_ino = 0;
+            de.d_off = 0;
+            de.d_reclen = core::mem::size_of::<Dirent>() as u16;
+            de.d_type = dtype(if is_dir { V_DIR } else { V_FILE });
+            let n = name.len().min(255);
+            de.d_name[..n].copy_from_slice(&name[..n]);
+            for b in de.d_name[n..].iter_mut() {
+                *b = 0;
+            }
+            return 1;
+        }
     }
 
     0

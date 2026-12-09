@@ -110,6 +110,26 @@ alarm, syslog, times, uname, uptime
   relative paths in children; a file outlives the shell that wrote it; errors for `> /etc/x`,
   `> /tmp`, `rm /etc/motd`, `rm /tmp`, `cd /etc/motd`.
 
+### tmpfs directories and ls (2026-12-08)
+- `mkdir` (32) and `rmdir` (33): tmpfs directories nest; `rmdir` refuses non-empty directories
+  (`ENOTEMPTY`) and mount points (`EBUSY`). `getdents` now continues across calls (it restarted at
+  entry 0, so a reader looping to the end never finished) and reports real `d_type` values;
+  `/bin`, `/sbin`, `/etc` list their initramfs files. GVIBU ships `ls [-aF]`, `mkdir`, `rmdir`.
+- Kernel heap leak fixed: every initramfs lookup allocated a vnode that was never freed (80 bytes
+  per command, measured through the new heap figure in the reap line). The acceptance test now
+  requires an identical heap after each of the 100 cycles.
+
+### Raw terminal mode and shell line editing (2026-12-08)
+- `tcsetattr` applies ICANON, ECHO and ISIG; without ICANON bytes reach `read` as they arrive.
+  `tcgetattr`/`tcsetattr` returned errors as positive numbers; they are negative now.
+- VISH on VIBIX edits its own input line in raw mode (echo, backspace, Up/Down history, 32
+  entries) and restores cooked mode before running a command. A history bug (browsing state
+  survived a recalled line, so the next Up skipped an entry) was found by the acceptance run.
+- Acceptance: Up recalls and runs the previous line, Up+Down gives an empty line, DEL edits, and
+  `head -n 1` started from the shell reads an echoed cooked line. Negative controls: without
+  kernel raw mode every line is echoed twice; without the shell's cooked restore `head`'s input
+  is not echoed.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
@@ -136,14 +156,14 @@ alarm, syslog, times, uname, uptime
 
 1. ~~**Pipelines and redirection**~~ — done 2026-12-07 (see "Milestone 1" above).
 2. ~~**Writable in-memory files**~~ — done 2026-12-08 (see "Milestone 2" above).
-3. **Minimal editor** — line or screen editor using raw tty mode.
+3. **Minimal editor** — line or screen editor using raw tty mode (raw mode exists since
+   2026-12-08; `c_cc`/VMIN/VTIME and window size beyond the fixed 80x25 are still missing).
 4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
 5. **Terminal MVP** — raw-mode line editing with history in VISH (TCSETS is a no-op today, so VISH
    reads cooked lines), job control basics, `PATH` utilities.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
-Known gaps after milestone 2: tmpfs has no subdirectories (`mkdir`), no `ls` command yet (the
-kernel's `getdents` lists `/tmp`), no `rename`/`O_EXCL`, and its pages must come from the low 32 MiB
+Known gaps after milestone 2: tmpfs has no `rename`/`O_EXCL`, and its pages must come from the low 32 MiB
 the kernel identity-maps. Shell builtins cannot run inside multi-stage pipelines; no `<<`
 here-documents; only `2>&1` and `>&2` descriptor duplications; a pipeline cannot be interrupted
 with Ctrl-C unless a stage reads the tty (SIGINT goes to the blocked tty reader only); the std

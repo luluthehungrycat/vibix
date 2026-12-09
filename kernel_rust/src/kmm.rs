@@ -309,6 +309,11 @@ pub fn test(serial: &mut crate::serial::SerialPort) {
 }
 
 #[allow(dead_code)]
+/// Bytes currently free in the kernel heap (sum of the free list).
+pub fn free_bytes() -> usize {
+    compute_free_bytes()
+}
+
 fn compute_free_bytes() -> usize {
     unsafe {
         let mut total = 0usize;

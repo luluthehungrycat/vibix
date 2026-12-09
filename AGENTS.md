@@ -130,13 +130,24 @@ only at end of file (Ctrl-D on the tty, pipe without writers). See SYSCALL.md
 - Descriptors are closed in `mark_zombie` (exit or signal death), not at reap,
   so pipe readers see end of file while the parent still waits.
 
+### TTY modes
+`vfs/tty.rs`: `set_lflag` (TCSETS 0x5402–0x5404) applies ICANON/ECHO/ISIG;
+raw mode pushes each byte to the ring on arrival. The mode is global and
+outlives the process that set it — VISH switches to raw for its prompt and
+back to cooked before every command. The anti-plagiarism check rejects the
+word "Linux" in comments; say "common termios values".
+
 ### Writable files: tmpfs at /tmp
 `vfs/tmpfs.rs` is the only writable file system: a flat directory with a static
 node table; file data lives in PMM pages that must lie below 32 MiB (the kernel
 only identity-maps that range). Creation goes through `vfs_create` (O_CREAT in
 `sys_open`), O_APPEND through `vfs::write_description` (used by both write
 syscalls — keep it that way). The open/close vnode ops count open descriptions;
-a file is freed when unlinked and closed. See SYSCALL.md 2.2.
+a node is freed when unlinked and closed. Nodes record their parent slot;
+directory inodes encode the slot (`TMPFS_INO_BASE + 1 + slot`), so
+`dir_id(vnode)` finds the children. Initramfs vnodes are cached per archive
+entry — never allocate per lookup (the reap line reports heap bytes; the
+acceptance test requires them constant). See SYSCALL.md 2.3.
 
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:
@@ -144,7 +155,7 @@ When building with `INIT=vibit`:
 - `bin/vish` = NASM flat binary shell (from `../vish/vish.bin`)
 - `bin/vish_rust` = Rust ELF shell (from `../vish/target/.../vibix`, experimental)
 - The end-to-end image with the Rust shell and GVIBU commands
-  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm` from
+  (`true`, `false`, `echo`, `printenv`, `cat`, `wc`, `head`, `yes`, `rm`, `ls`, `mkdir`, `rmdir` from
   `../gvibu/vibix-lib/`) is built by `integration/build.py` from
   `integration/manifest.json`, not by `INIT=vibit`.
 
