@@ -154,6 +154,22 @@ alarm, syslog, times, uname, uptime
   pipeline stage; every page and heap byte is returned. Negative control: with the old
   handler the first probe halts the guest (`VIBIX: EXCEPTION`).
 
+### Milestone 4: persistent storage at /data (2026-12-09)
+- Kernel: ATA PIO driver for the primary IDE master (`ata.rs`; polled, LBA28, write cache
+  flushed once per operation) and VBFS (`vfs/diskfs.rs`), a small inode file system with
+  4 KiB blocks, a block bitmap, 128 inodes, 12 direct blocks plus one indirect block per file,
+  and 32-byte directory entries. Mounted at `/data` when the disk carries a VBFS superblock;
+  otherwise `/data` is an empty read-only directory and the boot log says why.
+- Every existing program works on it unchanged (shell redirections, `cat`, `wc`, `head`, `ls`,
+  `mkdir`, `rmdir`, `rm`, `edit`): the VFS write paths now dispatch to any writable file system.
+- `integration/vbfs.py` formats images (`mkfs`) and reads them back (`ls`, `tree`, `cat`, `df`).
+- Acceptance: one fresh 16 MiB image, three boots. Boot 1 writes files, a directory and a
+  60000-byte file (indirect block) and checks errors; boot 2 finds them intact after the
+  power-off, rewrites one and removes the rest; boot 3 finds the rewrite and every removed
+  block and inode free again (kernel mount line). A host-side read of the image after boots 1
+  and 2 must agree. Negative controls: boot-2 checks against a fresh image fail; without a
+  disk or with an unformatted one `/data` is read-only and the image is left untouched.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
@@ -182,7 +198,9 @@ alarm, syslog, times, uname, uptime
 2. ~~**Writable in-memory files**~~ — done 2026-12-08 (see "Milestone 2" above).
 3. ~~**Minimal editor**~~ — done 2026-12-08: GVIBU `edit` (see "Full-screen editor" above).
    Still missing: `c_cc`/VMIN/VTIME, a real window size (fixed 80x25), search, undo.
-4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
+4. ~~**Persistent block storage**~~ — first slice done 2026-12-09: ATA PIO + VBFS at `/data`
+   (see "Milestone 4" above). Still missing: `rename`, a consistency checker or journal,
+   virtio-blk, a guest-side `mkfs`, more than 126 files, booting the root file system from disk.
 5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08); job
    control basics and `PATH` utilities remain.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.

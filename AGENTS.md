@@ -138,7 +138,7 @@ back to cooked before every command. The anti-plagiarism check rejects the
 word "Linux" in comments; say "common termios values".
 
 ### Writable files: tmpfs at /tmp
-`vfs/tmpfs.rs` is the only writable file system: a flat directory with a static
+`vfs/tmpfs.rs` is one of two writable file systems (VBFS below): a flat directory with a static
 node table; file data lives in PMM pages that must lie below 32 MiB (the kernel
 only identity-maps that range). Creation goes through `vfs_create` (O_CREAT in
 `sys_open`), O_APPEND through `vfs::write_description` (used by both write
@@ -148,6 +148,20 @@ directory inodes encode the slot (`TMPFS_INO_BASE + 1 + slot`), so
 `dir_id(vnode)` finds the children. Initramfs vnodes are cached per archive
 entry — never allocate per lookup (the reap line reports heap bytes; the
 acceptance test requires them constant). See SYSCALL.md 2.3.
+
+### Persistent files: VBFS at /data
+`ata.rs` is a polled ATA PIO driver (primary master, LBA28, interrupts off);
+`vfs/diskfs.rs` is VBFS, mounted at `/data` by `vfs_init` when the disk has a
+VBFS superblock. `vfs::writable()` lists the writable file systems: route new
+write paths (create, unlink, mkdir, rmdir) through it, never test for TmpFS
+alone. VBFS keeps all state in static buffers (no PMM or heap use) and one
+in-memory Vnode per on-disk inode (`NODES[ino]`), so vnode references stay
+valid. Write-through: every mutating operation ends with `sync_meta()`
+(dirty bitmap/inode sectors, then one drive flush). Write only changed
+sectors: under KVM each 16-bit PIO word is a port access, and whole-block
+writes made `yes | head -n 30000 > /data/big` take 4 s instead of 1 s.
+`integration/vbfs.py` formats and reads images on the host; keep it in step
+with the format comment at the top of `diskfs.rs`.
 
 ### Initramfs Layout for `INIT=vibit`
 When building with `INIT=vibit`:

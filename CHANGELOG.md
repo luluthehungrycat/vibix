@@ -1,5 +1,41 @@
 # Changelog
 
+## 2026-12-09 (later): milestone 4 — persistent storage at /data
+
+### Kernel
+- **ATA PIO driver** (`ata.rs`, new): primary IDE master on the legacy ports of QEMU's `pc`
+  machine; IDENTIFY at boot, LBA28 sector reads and writes with bounded polling (no IRQ, nIEN
+  set), FLUSH CACHE as a separate call. Errors and timeouts become `-EIO`.
+- **VBFS** (`vfs/diskfs.rs`, new), mounted at `/data`: 4 KiB blocks, superblock, one bitmap
+  block, 128 inodes of 64 bytes (12 direct + 1 indirect block pointers: files up to 4 243 456
+  bytes), directories of 32-byte entries (names up to 27 bytes). Create, read, write, append,
+  O_TRUNC, unlink (deferred while open), mkdir, rmdir (ENOTEMPTY), getdents. Write-through:
+  each mutating call writes its data, then the changed bitmap and inode sectors, then flushes
+  the drive. Only changed 512-byte sectors are written (whole blocks when newly allocated, so
+  no deleted data survives in them); the last data block stays cached for small appends.
+  All state is in static buffers: no PMM pages or heap. Pointers read from disk are range
+  checked (`-EIO`).
+- Boot line: `VIBIX: /data: VBFS on ata0, <n> blocks of 4096 bytes, <f> free, <i> inodes free`,
+  or `VIBIX: /data: not mounted: <reason>` (no disk, no superblock, inconsistent superblock).
+- VFS: `vfs::writable()`; `open(O_CREAT)`, `unlink`, `mkdir` and `rmdir` dispatch to tmpfs or
+  VBFS instead of tmpfs only. rootfs lists `/data`. New errno `EIO` (5).
+- Measured: `yes | head -n 30000 > /data/big` (30000 two-byte writes) took 4.3 s under KVM
+  with whole-block writes and 1.08 s with sector writes; the host-side flush (`cache=unsafe`
+  made no difference) was not the cost, the port I/O per 16-bit word was.
+
+### Integration
+- `integration/vbfs.py` (new): `mkfs` (fresh image, default 16 MiB), `ls`, `tree`, `cat`, `df`.
+- `acceptance.py`: one fresh image per run, three boots (`Guest(disk=...)`, shared `boot` and
+  `poweroff` helpers). Boot 1 adds the `/data` step; boot 2 checks boot 1's files after the
+  power-off and rewrites/removes them; boot 3 checks the rewrite and that the mount line
+  reports every removed block and inode free. The host reads the image after boots 1 and 2
+  and must agree. `ls -F /` now lists `data/`.
+- Negative controls (run by hand, not part of the suite): boot-2 checks against a freshly
+  formatted image fail at the mount line (4092 free instead of 4072); with no disk, or an
+  all-zero image, `/data` is read-only (`Read-only file system`) and the image stays all zero.
+- `make run DISK=image` attaches an image for interactive use.
+- Docs: `SYSCALL.md` 2.6, `ROADMAP.md` (milestone 4), `AGENTS.md`, `integration/README.md`.
+
 ## 2026-12-09: user faults terminate the process, not the machine
 
 ### Kernel
