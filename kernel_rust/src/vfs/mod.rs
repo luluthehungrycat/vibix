@@ -85,6 +85,7 @@ pub const EEXIST:  i32 = 17;
 pub const EFBIG:   i32 = 27;
 pub const ENOSPC:  i32 = 28;
 pub const EBUSY:   i32 = 16;
+pub const EXDEV:   i32 = 18;
 pub const ENOTEMPTY: i32 = 39;
 
 //==============================================================================
@@ -584,10 +585,10 @@ pub unsafe fn vfs_init() {
                         "VIBIX: /data: VBFS on ata0, {} blocks of 4096 bytes, {} free, {} inodes free\n",
                         blocks, free, inodes);
                     let r = crate::vfs::diskfs::check_report();
-                    if r.blocks_marked + r.entries_removed + r.orphan_inodes + r.leaked_blocks != 0 {
+                    if r.blocks_marked + r.entries_removed + r.names_removed + r.orphan_inodes + r.leaked_blocks != 0 {
                         let _ = write!(serial,
-                            "VIBIX: /data: check repaired {} block marks and {} stale entries; {} orphan inodes, {} leaked blocks kept\n",
-                            r.blocks_marked, r.entries_removed, r.orphan_inodes, r.leaked_blocks);
+                            "VIBIX: /data: check repaired {} block marks, {} stale entries and {} second names; {} orphan inodes, {} leaked blocks kept\n",
+                            r.blocks_marked, r.entries_removed, r.names_removed, r.orphan_inodes, r.leaked_blocks);
                     }
                 } else {
                     serial.writestrs(&["VIBIX: /data: not mounted: mount table full\n"]);
@@ -620,6 +621,7 @@ pub unsafe fn vfs_init() {
     crate::syscall::register(32, sys_mkdir);
     crate::syscall::register(33, sys_rmdir);
     crate::syscall::register(34, sys_ioctl);
+    crate::syscall::register(35, sys_rename);
 }
 
 //==============================================================================
@@ -1176,6 +1178,61 @@ fn sys_rmdir(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
         };
         (rc as i64) as u64
     }
+}
+
+//==============================================================================
+// rename(35) — move a file or directory within one file system
+//==============================================================================
+
+/// Rename `old` to `new`. Both must be on the same writable file system
+/// (EXDEV otherwise). An existing `new` is replaced if it has the same kind:
+/// a file replaces a file, a directory an empty directory. Mount points and
+/// "/" cannot be moved or replaced (EBUSY); a directory cannot move into
+/// its own subtree (EINVAL). Paths are canonical and there are no symbolic
+/// links, so the subtree test is a prefix test on the path.
+fn sys_rename(old: u64, new: u64, _arg3: u64, _arg4: u64) -> u64 {
+    match unsafe { rename(old, new) } {
+        Ok(()) => 0,
+        Err(e) => (-e as i64) as u64,
+    }
+}
+
+unsafe fn rename(old: u64, new: u64) -> Result<(), i32> {
+    let (old_buf, old_len) = user_path_canonical(old)?;
+    let (new_buf, new_len) = user_path_canonical(new)?;
+    let o = &old_buf[..old_len];
+    let n = &new_buf[..new_len];
+    let src = vfs_resolve(o)?;
+    if o == b"/" || n == b"/" || crate::vfs::mount::mount_find(o).is_some()
+        || crate::vfs::mount::mount_find(n).is_some()
+    {
+        return Err(EBUSY);
+    }
+    if !writable(src.fs_type) {
+        return Err(EROFS);
+    }
+    if o == n {
+        return Ok(());
+    }
+    if src.mode & V_DIR == V_DIR && n.len() > o.len() && n.starts_with(o) && n[o.len()] == b'/' {
+        return Err(EINVAL);
+    }
+    let (old_parent, old_name) = split_parent(o)?;
+    let (new_parent, new_name) = split_parent(n)?;
+    let old_dir = vfs_resolve(old_parent)?;
+    let new_dir = vfs_resolve(new_parent)?;
+    if new_dir.mode & V_DIR != V_DIR {
+        return Err(ENOTDIR);
+    }
+    if new_dir.fs_type != old_dir.fs_type {
+        return Err(if writable(new_dir.fs_type) { EXDEV } else { EROFS });
+    }
+    let rc = match old_dir.fs_type {
+        FsType::TmpFS => crate::vfs::tmpfs::tmpfs_rename(old_dir, old_name, new_dir, new_name),
+        FsType::DiskFS => crate::vfs::diskfs::diskfs_rename(old_dir, old_name, new_dir, new_name),
+        _ => -EROFS,
+    };
+    if rc < 0 { Err(-rc) } else { Ok(()) }
 }
 
 //==============================================================================

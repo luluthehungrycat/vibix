@@ -49,6 +49,7 @@
     {"path": "bin/ls", "artifact": "gvibu"},
     {"path": "bin/mkdir", "artifact": "gvibu"},
     {"path": "bin/rmdir", "artifact": "gvibu"},
+    {"path": "bin/mv", "artifact": "gvibu"},
     {"path": "bin/edit", "artifact": "gvibu"},
     {"path": "bin/fault", "artifact": "fault"}
   ],

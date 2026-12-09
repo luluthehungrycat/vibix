@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-09 (night, later): rename and mv
+
+### Kernel
+- `rename` (syscall 35) in tmpfs and VBFS: files and directories, across directories of one
+  file system, replacing a file or an empty directory of the same kind. Errors: EXDEV (new,
+  18) between `/tmp` and `/data`, EINVAL into its own subtree, EBUSY for `/` and mount points,
+  EISDIR/ENOTDIR on a kind mismatch, ENOTEMPTY, EROFS, ENOENT, ENAMETOOLONG.
+- VBFS write order: same-directory renames rewrite the name in one sector; other renames
+  write the new name, then clear the old one, then free a replaced inode. A power loss can
+  leave the inode with two names; the mount check now removes the second one (keeping the
+  first found) and reports it (`... and <d> second names; ...`) instead of refusing the disk.
+  No journal: this is ordering, not atomicity of the whole call.
+
+### GVIBU (branch `claude/mv`)
+- `mv [-i] [-f] [-n] [-v] [--] SOURCE DEST`, GVIBU host semantics (DEST is the new name).
+
+### Integration
+- `mv` in tmpfs (boot 1) and on VBFS (boot 2, persistence checked in boot 3), with every error
+  above; a fourth damaged image carries an interrupted rename. KVM and TCG: `PASS: 292 external
+  commands over 3 boots of one disk and 4 boots of damaged copies`. Negative control: with the
+  second-name repair turned back into a refusal, the run fails at the twonames image.
+
 ## 2026-12-09 (night): pinned cross-repo build
 
 ### Integration

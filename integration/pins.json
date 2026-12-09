@@ -3,11 +3,11 @@
   "pins": {
     "vibit": "fefff506ddc730c35a3d53dde0ee8363266fbd9b",
     "vish": "b2522ea2c954cfe3403fad1be22ed8757363b68f",
-    "gvibu": "e4f8a41959cfefd41e0aff983bcfb760154aaf74"
+    "gvibu": "337db24e07177816a27d6c2be5b1d55d9d952773"
   },
   "from": {
     "vibit": "claude/untrack-build-outputs (luluthehungrycat/vibit#5)",
     "vish": "claude/prompt-after-raw (luluthehungrycat/vish#6)",
-    "gvibu": "claude/edit (luluthehungrycat/gvibu#11)"
+    "gvibu": "claude/mv (luluthehungrycat/gvibu, mv on rename)"
   }
 }

@@ -165,12 +165,13 @@ alarm, syslog, times, uname, uptime
 - `integration/vbfs.py` formats images (`mkfs`) and reads them back (`ls`, `tree`, `cat`, `df`).
 - Acceptance: one fresh 16 MiB image, three boots. Boot 1 writes files, a directory and a
   60000-byte file (indirect block) and checks errors; boot 2 finds them intact after the
-  power-off, rewrites one and removes the rest; boot 3 finds the rewrite and every removed
+  power-off, rewrites one, removes the rest and renames files and directories (`mv`, rename
+  syscall 35); boot 3 finds the rewrite, the renamed tree and every removed
   block and inode free again (kernel mount line). A host-side read of the image after boots 1
   and 2 must agree, and `vbfs.py check` must find no leak, orphan or damage after every boot.
-- Mount check (`check_and_repair`): images with a block shared by two files, an inode with two
-  names, or pointers outside the data area are refused; power-loss leftovers are repaired or
-  reported. Three damaged copies of boot 1's disk are booted in every acceptance run. Negative controls: boot-2 checks against a fresh image fail; without a
+- Mount check (`check_and_repair`): images with a block shared by two files or pointers outside
+  the data area are refused; power-loss leftovers (including the second name of an interrupted
+  rename) are repaired or reported. Four damaged copies of boot 1's disk are booted in every acceptance run. Negative controls: boot-2 checks against a fresh image fail; without a
   disk or with an unformatted one `/data` is read-only and the image is left untouched.
 
 ### Tests
@@ -202,13 +203,13 @@ alarm, syslog, times, uname, uptime
 3. ~~**Minimal editor**~~ — done 2026-12-08: GVIBU `edit` (see "Full-screen editor" above).
    Still missing: `c_cc`/VMIN/VTIME, a real window size (fixed 80x25), search, undo.
 4. ~~**Persistent block storage**~~ — first slice done 2026-12-09: ATA PIO + VBFS at `/data`
-   (see "Milestone 4" above). Still missing: `rename`, a journal,
+   (see "Milestone 4" above). `rename` added 2026-12-09. Still missing: a journal,
    virtio-blk, a guest-side `mkfs`, more than 126 files, booting the root file system from disk.
 5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08); job
    control basics and `PATH` utilities remain.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
-Known gaps after milestone 2: tmpfs has no `rename`/`O_EXCL`, and its pages must come from the low 32 MiB
+Known gaps after milestone 2: tmpfs has no `O_EXCL`, and its pages must come from the low 32 MiB
 the kernel identity-maps. Shell builtins cannot run inside multi-stage pipelines; no `<<`
 here-documents; only `2>&1` and `>&2` descriptor duplications; a pipeline cannot be interrupted
 with Ctrl-C unless a stage reads the tty (SIGINT goes to the blocked tty reader only); the std

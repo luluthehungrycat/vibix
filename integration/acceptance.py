@@ -458,8 +458,8 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "printenv",
-                                      "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
+    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "head", "ls", "mkdir", "mv",
+                                      "printenv", "rm", "rmdir", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
     check_external(guest, "ls /etc/motd", ["/etc/motd"], 0, seen)
@@ -479,7 +479,28 @@ def scenario(guest: Guest, log):
     expect(out == [] and exits == [], f"cd /: {out!r} {exits!r}")
     check_external(guest, "rmdir /tmp/d", ["rmdir: /tmp/d: Directory not empty"], 1, seen)
     check_external(guest, "rm /tmp/d", ["rm: /tmp/d: Is a directory"], 1, seen)
-    check_external(guest, "rm /tmp/d/f /tmp/d/g", [], 0, seen)
+    step("rename in tmpfs: files, directories, replacement, errors")
+    check_external(guest, "mv /tmp/d/f /tmp/d/h", [], 0, seen)
+    check_external(guest, "ls /tmp/d", ["g", "h"], 0, seen)
+    check_external(guest, "mv -v /tmp/d/h /tmp/h", ["renamed '/tmp/d/h' -> '/tmp/h'"], 0, seen)
+    check_external(guest, "mv /tmp/h /tmp/d/g", [], 0, seen)
+    check_external(guest, "cat /tmp/d/g", ["x"], 0, seen)
+    check_external(guest, "ls -F /tmp", ["d/", "keep"], 0, seen)
+    check_external(guest, "mv -n /tmp/d/g /tmp/keep", [], 0, seen)
+    check_external(guest, "ls /tmp/d", ["g"], 0, seen)
+    check_external(guest, "mv /tmp/d /tmp/d/sub", ["mv: cannot move '/tmp/d' to '/tmp/d/sub': Invalid argument"], 1, seen)
+    check_external(guest, "mv /tmp/d /tmp/e", [], 0, seen)
+    check_external(guest, "cat /tmp/e/g", ["x"], 0, seen)
+    check_external(guest, "mv /tmp/e /tmp/keep", ["mv: cannot move '/tmp/e' to '/tmp/keep': Not a directory"], 1, seen)
+    check_external(guest, "mv /tmp/keep /tmp/e", ["mv: cannot move '/tmp/keep' to '/tmp/e': Is a directory"], 1, seen)
+    check_external(guest, "mv /tmp/e/g /data/g", ["mv: cannot move '/tmp/e/g' to '/data/g': Invalid cross-device link"], 1, seen)
+    check_external(guest, "mv /tmp/nope /tmp/x", ["mv: cannot move '/tmp/nope' to '/tmp/x': No such file or directory"], 1, seen)
+    check_external(guest, "mv /etc/motd /tmp/motd", ["mv: cannot move '/etc/motd' to '/tmp/motd': Read-only file system"], 1, seen)
+    check_external(guest, "mv /tmp /tmp/x", ["mv: cannot move '/tmp' to '/tmp/x': Device or resource busy"], 1, seen)
+    check_external(guest, "mv /tmp/e /tmp/d /tmp/f", ["mv: extra operand '/tmp/f'"], 1, seen)
+    check_external(guest, "mv /tmp/e", ["mv: missing operand"], 1, seen)
+    check_external(guest, "mv /tmp/e /tmp/d", [], 0, seen)
+    check_external(guest, "rm /tmp/d/g", [], 0, seen)
     check_external(guest, "rmdir /tmp/d", [], 0, seen)
     check_external(guest, "ls /tmp", ["keep"], 0, seen)
     after = guest.reaps[-1][1]
@@ -706,10 +727,10 @@ FRESH_FREE = DISK_MIB * 256 - 4   # superblock, bitmap, two inode-table blocks
 AFTER_BOOT1 = (FRESH_FREE - 20, 126 - 4)
 # Boot 2 removes /big, /docs/readme and /docs and rewrites /notes. The root
 # directory keeps its one data block (directories never shrink).
-AFTER_BOOT2 = (FRESH_FREE - 2, 126 - 1)
+AFTER_BOOT2 = (FRESH_FREE - 5, 126 - 5)
 HOST_TREE = {
     1: ["/big 60000", "/docs/", "/docs/readme 20", "/notes 23"],
-    2: ["/notes 9"],
+    2: ["/q/", "/z/", "/z/b/", "/z/b/f 6", "/z/notes 9"],
 }
 
 
@@ -763,18 +784,45 @@ def reboot_scenario(guest: Guest, log, phase: int):
         check_external(guest, "rm /data/docs/readme", [], 0, seen)
         check_external(guest, "rmdir /data/docs", [], 0, seen)
         check_external(guest, "ls -F /data", ["notes"], 0, seen)
+        step("boot 2: rename on VBFS: across directories, directories, replacement, errors")
+        check_external(guest, "mkdir /data/a", [], 0, seen)
+        check_external(guest, "mkdir /data/a/b", [], 0, seen)
+        check_external(guest, "echo old > /data/a/b/f", [], 0, seen)
+        check_external(guest, "mv /data/notes /data/a/notes", [], 0, seen)
+        check_external(guest, "mv /data/a /data/z", [], 0, seen)
+        check_external(guest, "ls -F /data/z", ["b/", "notes"], 0, seen)
+        check_external(guest, "mv /data/z /data/z/b/c", ["mv: cannot move '/data/z' to '/data/z/b/c': Invalid argument"], 1, seen)
+        check_external(guest, "mv /data/z/notes /tmp/notes",
+                       ["mv: cannot move '/data/z/notes' to '/tmp/notes': Invalid cross-device link"], 1, seen)
+        check_external(guest, "echo other > /data/o", [], 0, seen)
+        check_external(guest, "mv /data/o /data/z", ["mv: cannot move '/data/o' to '/data/z': Is a directory"], 1, seen)
+        check_external(guest, "mv /data/z/b /data/o", ["mv: cannot move '/data/z/b' to '/data/o': Not a directory"], 1, seen)
+        check_external(guest, "mv /data/o /data/z/b/f", [], 0, seen)
+        check_external(guest, "cat /data/z/b/f", ["other"], 0, seen)
+        check_external(guest, "mkdir /data/e", [], 0, seen)
+        check_external(guest, "mv /data/e /data/z/b", ["mv: cannot move '/data/e' to '/data/z/b': Directory not empty"], 1, seen)
+        check_external(guest, "mv /data/e /data/y", [], 0, seen)
+        check_external(guest, "mkdir /data/q", [], 0, seen)
+        check_external(guest, "mv /data/y /data/q", [], 0, seen)
+        check_external(guest, "mv /data /data/x", ["mv: cannot move '/data' to '/data/x': Device or resource busy"], 1, seen)
+        check_external(guest, "mv /data/q /data/abcdefghijklmnopqrstuvwxyz0123",
+                       ["mv: cannot move '/data/q' to '/data/abcdefghijklmnopqrstuvwxyz0123': File name too long"], 1, seen)
+        check_external(guest, "ls -F /data", ["q/", "z/"], 0, seen)
     else:
-        step("boot 3: boot 2's changes survived; every removed block and inode is free")
+        step("boot 3: boot 2's changes and renames survived; every removed block and inode is free")
         expect_mount(guest, *AFTER_BOOT2)
-        check_external(guest, "ls -F /data", ["notes"], 0, seen)
-        check_external(guest, "cat /data/notes", ["replaced"], 0, seen)
+        check_external(guest, "ls -F /data", ["q/", "z/"], 0, seen)
+        check_external(guest, "ls -F /data/z", ["b/", "notes"], 0, seen)
+        check_external(guest, "cat /data/z/notes", ["replaced"], 0, seen)
+        check_external(guest, "cat /data/z/b/f", ["other"], 0, seen)
+        check_external(guest, "ls /data/q", [], 0, seen)
     step(f"boot {phase}: poweroff through VIBIT")
     poweroff(guest, log, seen)
     return len(seen)
 
 
-CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks and (\d+) stale entries; "
-                        r"(\d+) orphan inodes, (\d+) leaked blocks kept")
+CHECK_LINE = re.compile(r"VIBIX: /data: check repaired (\d+) block marks, (\d+) stale entries and "
+                        r"(\d+) second names; (\d+) orphan inodes, (\d+) leaked blocks kept")
 
 
 def damage(src: Path, dst: Path, kind: str):
@@ -794,6 +842,14 @@ def damage(src: Path, dst: Path, kind: str):
     elif kind == "stale":     # /docs/readme's inode was freed, its entry kept
         data[inode_off(readme):inode_off(readme) + vbfs.INODE_SIZE] = bytes(vbfs.INODE_SIZE)
         clear_bit(readme_block)
+    elif kind == "twonames":  # `mv /data/notes /data/docs/notes` cut off after its first write
+        docs = img.lookup("/docs")
+        size = img.inode(docs)[1]
+        assert size + vbfs.DIRENT <= vbfs.BLOCK
+        entry = struct.pack("<I", notes) + b"notes".ljust(vbfs.DIRENT - 4, b"\0")
+        at = img.inode(docs)[2][0] * vbfs.BLOCK + size
+        data[at:at + vbfs.DIRENT] = entry
+        struct.pack_into("<I", data, inode_off(docs) + 4, size + vbfs.DIRENT)
     dst.write_bytes(data)
 
 
@@ -813,16 +869,22 @@ def damaged_scenario(guest: Guest, log, kind: str):
         m = CHECK_LINE.search(guest.text)
         expect(m is not None, f"damaged disk ({kind}): no check line")
         counts = tuple(int(g) for g in m.groups())
-        want = (1, 0, 0, 0) if kind == "unmarked" else (0, 1, 0, 0)
+        want = {"unmarked": (1, 0, 0, 0, 0), "stale": (0, 1, 0, 0, 0),
+                "twonames": (0, 0, 1, 0, 0)}[kind]
         expect(counts == want, f"damaged disk ({kind}): check reported {counts}, expected {want}")
         if kind == "unmarked":
             # The re-marked block stays /notes': a new file must not get it.
             check_external(guest, "echo new file > /data/new", [], 0, seen)
             check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
             check_external(guest, "cat /data/new", ["new file"], 0, seen)
-        else:
+        elif kind == "stale":
             check_external(guest, "ls /data/docs", [], 0, seen)
             check_external(guest, "rmdir /data/docs", [], 0, seen)
+        else:
+            # The root directory is scanned first: /notes stays, /docs/notes goes.
+            check_external(guest, "ls /data/docs", ["readme"], 0, seen)
+            check_external(guest, "cat /data/notes", ["first line", "second line"], 0, seen)
+            check_external(guest, "rm /data/notes", [], 0, seen)
     poweroff(guest, log, seen)
     return len(seen)
 
@@ -885,7 +947,7 @@ def main() -> int:
                 host_view(disk, phase, log)
             if phase == 1:
                 # Damaged copies of boot 1's disk; boots 2 and 3 use the original.
-                for kind in ("shared", "unmarked", "stale"):
+                for kind in ("shared", "unmarked", "stale", "twonames"):
                     copy = disk.with_name(f"{disk.stem}-{kind}.img")
                     damage(disk, copy, kind)
                     guest = Guest(args.qemu, args.accel, args.kernel, scale=scale, disk=copy)
@@ -899,7 +961,7 @@ def main() -> int:
                 host_check(disk, "boot 3", log)
         verdict, code = "PASS", 0
         log(f"PASS ({args.accel}): {launched} external commands over 3 boots of one disk "
-            f"and 3 boots of damaged copies")
+            f"and 4 boots of damaged copies")
     except Failure as error:
         log(f"FAIL ({args.accel}): {error}")
         if guests:

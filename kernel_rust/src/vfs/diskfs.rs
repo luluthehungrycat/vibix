@@ -26,10 +26,11 @@
 // on the medium when its system call returns. The block last read or
 // written stays in DATA_BUF, so small appends do not re-read it. A power
 // loss inside an operation can leak blocks or lose that operation's data;
-// there is no journal. Mounting runs check_and_repair: images whose blocks
-// or inodes are shared, or whose pointers leave the data area, are refused
-// (they would mix data between files); what a power loss can leave behind
-// is repaired or reported.
+// there is no journal. diskfs_rename orders its writes so a moved inode
+// always keeps a name. Mounting runs check_and_repair: images whose blocks
+// are shared, or whose pointers leave the data area, are refused (they would
+// mix data between files); what a power loss can leave behind is repaired
+// or reported.
 //
 // Every on-disk inode has one in-memory Vnode (NODES[ino]), so vnode
 // references stay valid as long as the inode exists. A file or directory
@@ -677,6 +678,60 @@ pub unsafe fn diskfs_rmdir(dir: &Vnode, name: &[u8]) -> i32 {
     match run() { Ok(()) => 0, Err(e) => -e }
 }
 
+/// Move entry `old_name` of `old_dir` to `new_name` in `new_dir`, replacing
+/// a file with a file or an empty directory with a directory.
+///
+/// Write order, so a power loss never loses the moved inode's name:
+///   same directory, no target   the entry's name is rewritten in place
+///                               (one sector: old or new name, never neither)
+///   otherwise                   the new name is written first (a new entry,
+///                               or the target's entry now naming the source),
+///                               then the old entry is cleared, then a
+///                               replaced inode is released
+/// A crash between the first two writes leaves the inode with two names;
+/// the mount check keeps the first one it finds and removes the others. A
+/// crash before the release leaves the replaced inode as a reported orphan.
+pub unsafe fn diskfs_rename(old_dir: &Vnode, old_name: &[u8], new_dir: &Vnode, new_name: &[u8]) -> i32 {
+    let run = || -> Result<(), i32> {
+        let od = dir_ino(old_dir)?;
+        let nd = dir_ino(new_dir)?;
+        check_name(new_name)?;
+        let (old_off, ino) = dir_find(od, old_name)?.ok_or(ENOENT)?;
+        let is_dir = INODES[ino as usize].mode & V_DIR == V_DIR;
+        match dir_find(nd, new_name)? {
+            Some((_, target)) if target == ino => Ok(()),
+            Some((target_off, target)) => {
+                let target_dir = INODES[target as usize].mode & V_DIR == V_DIR;
+                if is_dir && !target_dir {
+                    return Err(ENOTDIR);
+                }
+                if !is_dir && target_dir {
+                    return Err(EISDIR);
+                }
+                if target_dir && dir_scan(target, |_, _, _| true)? {
+                    return Err(ENOTEMPTY);
+                }
+                let word = ino.to_le_bytes();
+                write_at(nd, word.as_ptr(), 4, target_off)?;
+                dir_remove(od, old_off)?;
+                release(target)
+            }
+            None if od == nd => {
+                let mut name = [0u8; DIRENT_SIZE - 4];
+                name[..new_name.len()].copy_from_slice(new_name);
+                write_at(od, name.as_ptr(), name.len(), old_off + 4)?;
+                sync_meta()
+            }
+            None => {
+                dir_add(nd, new_name, ino)?;
+                dir_remove(od, old_off)?;
+                sync_meta()
+            }
+        }
+    };
+    match run() { Ok(()) => 0, Err(e) => -e }
+}
+
 //==============================================================================
 // Vnode operations
 //==============================================================================
@@ -736,6 +791,8 @@ pub struct CheckReport {
     pub blocks_marked: u32,
     /// Directory entries naming a free inode: removed.
     pub entries_removed: u32,
+    /// Second names of an inode (an interrupted rename): removed.
+    pub names_removed: u32,
     /// Live inodes no directory names (unreachable, kept).
     pub orphan_inodes: u32,
     /// Blocks marked used that no inode references (unreachable, kept).
@@ -743,7 +800,7 @@ pub struct CheckReport {
 }
 
 static mut REPORT: CheckReport = CheckReport {
-    blocks_marked: 0, entries_removed: 0, orphan_inodes: 0, leaked_blocks: 0,
+    blocks_marked: 0, entries_removed: 0, names_removed: 0, orphan_inodes: 0, leaked_blocks: 0,
 };
 
 pub fn check_report() -> CheckReport {
@@ -776,7 +833,8 @@ unsafe fn claim(b: u32) -> Result<(), &'static str> {
 /// uses while the bitmap calls it free, would let one file's data appear in
 /// another. Such images are refused; the states a power loss between a data
 /// and a metadata write can leave are repaired (referenced block marked
-/// free, entry naming a freed inode) or reported (orphan inode, leaked block).
+/// free, entry naming a freed inode, second name from an interrupted
+/// rename) or reported (orphan inode, leaked block).
 unsafe fn check_and_repair() -> Result<(), &'static str> {
     REPORT = CheckReport::default();
     SEEN.0.fill(0);
@@ -840,14 +898,47 @@ unsafe fn check_and_repair() -> Result<(), &'static str> {
             REPORT.entries_removed += 1;
         }
     }
-    for ino in 2..SB.inode_count as usize {
-        if INODES[ino].mode == 0 {
+    // A rename interrupted between writing the new name and clearing the
+    // old one leaves an inode with two names. Keep the first entry found
+    // (directories in inode order, entries in disk order), remove the rest.
+    let mut kept = [false; MAX_INODES];
+    for dir in 1..SB.inode_count {
+        if INODES[dir as usize].mode & 0o170000 != V_DIR {
             continue;
         }
-        match refs[ino] {
-            0 => REPORT.orphan_inodes += 1,
-            1 => {}
-            _ => return Err("inconsistent: an inode has more than one name"),
+        let mut extra = [0u64; 16];
+        let mut nextra = 0usize;
+        let mut full = false;
+        let scanned = dir_scan(dir, |off, ino, _| {
+            if refs[ino as usize] < 2 {
+                return false;
+            }
+            if !kept[ino as usize] {
+                kept[ino as usize] = true;
+                return false;
+            }
+            if nextra == extra.len() {
+                full = true;
+                return true;
+            }
+            extra[nextra] = off;
+            nextra += 1;
+            false
+        });
+        if scanned.is_err() {
+            return Err("cannot read a directory");
+        }
+        if full {
+            return Err("inconsistent: too many duplicate names");
+        }
+        for &off in &extra[..nextra] {
+            dir_remove(dir, off).map_err(|_| "cannot repair a directory")?;
+            REPORT.names_removed += 1;
+        }
+    }
+    for ino in 2..SB.inode_count as usize {
+        if INODES[ino].mode != 0 && refs[ino] == 0 {
+            REPORT.orphan_inodes += 1;
         }
     }
     for b in SB.data_start..SB.total_blocks {

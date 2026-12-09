@@ -332,6 +332,52 @@ pub unsafe fn tmpfs_rmdir(dir: &Vnode, name: &[u8]) -> i32 {
     0
 }
 
+/// Move entry `old_name` of `old_dir` to `new_name` in `new_dir`, replacing
+/// a file with a file or an empty directory with a directory. A replaced
+/// file that is still open keeps its data until the last close. The VFS
+/// layer has checked that a directory does not move into itself.
+#[allow(static_mut_refs)]
+pub unsafe fn tmpfs_rename(old_dir: &Vnode, old_name: &[u8], new_dir: &Vnode, new_name: &[u8]) -> i32 {
+    let parent = match dir_id(new_dir) {
+        Ok(p) => p,
+        Err(e) => return -e,
+    };
+    if new_name.is_empty() || new_name == b"." || new_name == b".." || new_name.contains(&b'/') {
+        return -EINVAL;
+    }
+    if new_name.len() > TMPFS_NAME_MAX {
+        return -ENAMETOOLONG;
+    }
+    let source = match tmpfs_lookup(old_dir, old_name) {
+        Ok(vn) => node_of(vn),
+        Err(e) => return -e,
+    };
+    if let Ok(vn) = tmpfs_lookup(new_dir, new_name) {
+        let target = node_of(vn);
+        if ptr::eq(target, source) {
+            return 0;
+        }
+        if source.is_dir && !target.is_dir {
+            return -ENOTDIR;
+        }
+        if !source.is_dir && target.is_dir {
+            return -EISDIR;
+        }
+        if target.is_dir {
+            let slot = (target.vnode.ino - TMPFS_INO_BASE - 1) as usize;
+            if NODES.iter().any(|n| n.used && n.linked && n.parent == slot) {
+                return -ENOTEMPTY;
+            }
+        }
+        target.linked = false;
+        release_if_unused(target);
+    }
+    source.parent = parent;
+    source.name[..new_name.len()].copy_from_slice(new_name);
+    source.name_len = new_name.len();
+    0
+}
+
 //==============================================================================
 // File operations
 //==============================================================================

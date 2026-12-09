@@ -99,9 +99,10 @@ class Image:
     def check(self):
         """The kernel's mount check (diskfs.rs check_and_repair), without
         repairing. Returns (fatal error or None, counts of what the kernel
-        would repair or keep: blocks_marked, entries_removed, orphan_inodes,
-        leaked_blocks)."""
-        report = dict(blocks_marked=0, entries_removed=0, orphan_inodes=0, leaked_blocks=0)
+        would repair or keep: blocks_marked, entries_removed, names_removed,
+        orphan_inodes, leaked_blocks)."""
+        report = dict(blocks_marked=0, entries_removed=0, names_removed=0, orphan_inodes=0,
+                      leaked_blocks=0)
         bitmap = self.data[BLOCK:2 * BLOCK]
         used = lambda b: bitmap[b // 8] >> (b % 8) & 1
         seen = set()
@@ -154,7 +155,7 @@ class Image:
             if ino == self.root:
                 continue
             if refs.get(ino, 0) > 1:
-                return "an inode has more than one name", report
+                report["names_removed"] += refs[ino] - 1
             if refs.get(ino, 0) == 0:
                 report["orphan_inodes"] += 1
         report["leaked_blocks"] = sum(1 for b in range(self.data_start, self.blocks)
