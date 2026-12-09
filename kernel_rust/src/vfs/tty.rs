@@ -421,7 +421,9 @@ unsafe fn tty_write(_vnode: *mut Vnode, buf: *const u8, len: usize, _offset: &mu
 }
 
 pub unsafe fn tty_ioctl(_vnode: *mut Vnode, request: u64, arg: u64) -> i32 {
-    if arg == 0 {
+    // Largest result is a 60-byte termios; TIOCGWINSZ writes 8 bytes.
+    let out_len = match request as u32 { 0x5413 => 8, 0x5401 => 60, _ => 0 };
+    if arg == 0 || !crate::process::user_range_ok(arg, out_len) {
         return -EFAULT;
     }
     match request as u32 {

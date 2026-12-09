@@ -370,10 +370,75 @@ user_test:
     syscall
     lea rsi, [rel ut_str_refcount_ok]
     call ut_print_str
-    jmp .ut_done
+    jmp .ut_test9
 
 .ut_refcount_fail:
     lea rsi, [rel ut_str_fd_fail]
+    call ut_print_str
+
+.ut_test9:
+    ; ══════════════════════════════════════════════════════════════════════════
+    ; Test 9: buffers must be user memory. A kernel address (0x200000, the
+    ; kernel image) or an unmapped user address is refused with -EFAULT before
+    ; any vnode op copies through it.
+    ; ══════════════════════════════════════════════════════════════════════════
+    lea rdi, [rel ut_pipefd3]
+    mov eax, 20
+    syscall
+    test rax, rax
+    jnz .ut_efault_fail
+
+    mov edi, 1
+    mov esi, 0x200000          ; kernel image as the source of write(1)
+    mov edx, 8
+    mov eax, 1
+    syscall
+    cmp rax, -14
+    jne .ut_efault_fail
+
+    mov edi, [rel ut_pipefd3 + 4]
+    mov esi, 0x200000          ; kernel image as the source of VFS write
+    mov edx, 8
+    mov eax, 15
+    syscall
+    cmp rax, -14
+    jne .ut_efault_fail
+
+    mov edi, [rel ut_pipefd3]
+    mov esi, 0x200000          ; kernel image as the target of VFS read
+    mov edx, 8
+    mov eax, 14
+    syscall
+    cmp rax, -14
+    jne .ut_efault_fail
+
+    mov edi, [rel ut_pipefd3]
+    mov rsi, 0x00007000_00000000 ; canonical user address, not mapped
+    mov edx, 8
+    mov eax, 2
+    syscall
+    cmp rax, -14
+    jne .ut_efault_fail
+
+    lea rdi, [rel ut_str_slash]
+    mov esi, 0x200000          ; kernel image as the stat buffer
+    mov eax, 21
+    syscall
+    cmp rax, -14
+    jne .ut_efault_fail
+
+    mov edi, [rel ut_pipefd3 + 4]
+    mov eax, 13
+    syscall
+    mov edi, [rel ut_pipefd3]
+    mov eax, 13
+    syscall
+    lea rsi, [rel ut_str_efault_ok]
+    call ut_print_str
+    jmp .ut_done
+
+.ut_efault_fail:
+    lea rsi, [rel ut_str_efault_fail]
     call ut_print_str
 
 .ut_done:
@@ -547,6 +612,9 @@ ut_str_chdir_fail:   db "  [FAIL] chdir+getcwd test", 0x0A, 0
 ut_debug_cd:         db "CD=", 0
 ut_debug_gc:         db "GC=", 0
 
+ut_str_efault_ok:   db "  [OK] kernel and unmapped buffers rejected (EFAULT)", 0x0A, 0
+ut_str_efault_fail: db "  [FAIL] kernel or unmapped buffer accepted", 0x0A, 0
+ut_str_slash:       db "/", 0
 ut_str_fd_errors_ok:   db "  [OK] fd bounds/closed semantics", 0x0A, 0
 ut_str_fd_errors_fail: db "  [FAIL] fd bounds/closed semantics", 0x0A, 0
 ut_str_fd_helper_failure_path: db "  [TRACE] fd helper second-failure path", 0x0A, 0
@@ -567,6 +635,7 @@ ut_path_dev:        db "/dev", 0
 align 8
 ut_pipefd:      dd 0, 0         ; [0]=read_fd, [4]=write_fd (2 i32s)
 ut_pipefd2:     dd 0, 0
+ut_pipefd3:     dd 0, 0
 ut_dup_fd:      dd 0
 ut_readbuf:     resb 64
 ut_cwdbuf:      resb 256

@@ -16,6 +16,7 @@ pub mod pipe;
 pub mod initramfs;
 pub mod rootfs;
 pub mod tty;
+pub mod tmpfs;
 
 //==============================================================================
 // Vnode type flags (Unix-style mode bits)
@@ -34,8 +35,7 @@ pub const O_WRONLY: u32 = 1;
 pub const O_RDWR:   u32 = 2;
 pub const O_CREAT:  u32 = 0x0200;
 pub const O_TRUNC:  u32 = 0x0400;
-/// Append writes. Accepted and ignored: every writable vnode today is a
-/// device without a file position.
+/// Append writes: every write on the description goes to the end of file.
 pub const O_APPEND: u32 = 0x0008;
 /// Mask of the access-mode bits (O_RDONLY / O_WRONLY / O_RDWR).
 pub const O_ACCMODE: u32 = 0x0003;
@@ -73,6 +73,9 @@ pub const EPERM:   i32 = 1;
 pub const EAGAIN:  i32 = 11;
 pub const EISDIR:  i32 = 21;
 pub const EPIPE:   i32 = 32;
+pub const EEXIST:  i32 = 17;
+pub const EFBIG:   i32 = 27;
+pub const ENOSPC:  i32 = 28;
 
 //==============================================================================
 // Vnode operation function-pointer types
@@ -111,6 +114,7 @@ pub enum FsType {
     RootFS    = 0,
     DevFS     = 1,
     InitramFS = 2,
+    TmpFS     = 3,
 }
 
 //==============================================================================
@@ -282,6 +286,7 @@ pub fn vfs_lookup(dir: &mut Vnode, name: &[u8]) -> Result<&'static mut Vnode, i3
             // InitramFS directories are navigated through rootfs
             Err(ENOENT)
         }
+        FsType::TmpFS => unsafe { crate::vfs::tmpfs::tmpfs_lookup(dir, name) },
     }
 }
 
@@ -421,6 +426,78 @@ pub fn vfs_resolve_relative(cwd: &[u8], path: &[u8]) -> Result<&'static mut Vnod
     vfs_resolve(&buf[..pos])
 }
 
+/// Write through an open file description: the one place that applies
+/// O_APPEND (every write starts at the current end of file, even when another
+/// description extended the file in between) before calling the vnode's
+/// write op. Shared by write(1) and the VFS write(15) so both behave alike.
+/// Returns `None` if the vnode cannot be written.
+pub unsafe fn write_description(
+    of: *mut open_file::OpenFile,
+    vn: *mut Vnode,
+    buf: *const u8,
+    len: usize,
+) -> Option<isize> {
+    let write_fn = (*(*vn).ops).write?;
+    if (*of).flags & O_APPEND != 0 {
+        (*of).offset = (*vn).size;
+    }
+    Some(write_fn(vn, buf, len, &mut (*of).offset))
+}
+
+/// Make `path` absolute against the current process's working directory.
+/// Returns a buffer and the length of the path in it.
+pub fn current_absolute(path: &[u8]) -> Result<([u8; PATH_MAX], usize), i32> {
+    let mut buf = [0u8; PATH_MAX];
+    let mut pos = 0usize;
+    if path.first() != Some(&b'/') {
+        let cwd = &crate::process::process_mut(crate::process::current_pid()).cwd;
+        let cwd_len = cwd.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
+        buf[..cwd_len].copy_from_slice(&cwd[..cwd_len]);
+        pos = cwd_len;
+        if pos == 0 || buf[pos - 1] != b'/' {
+            if pos >= PATH_MAX { return Err(ENAMETOOLONG); }
+            buf[pos] = b'/';
+            pos += 1;
+        }
+    }
+    if pos + path.len() > PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    buf[pos..pos + path.len()].copy_from_slice(path);
+    Ok((buf, pos + path.len()))
+}
+
+/// Split an absolute path into (parent directory, final component), ignoring
+/// trailing slashes. `/` itself has no final component.
+pub fn split_parent(path: &[u8]) -> Result<(&[u8], &[u8]), i32> {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let path = &path[..end];
+    let slash = path.iter().rposition(|&b| b == b'/').ok_or(EINVAL)?;
+    let name = &path[slash + 1..];
+    if name.is_empty() {
+        return Err(EISDIR); // the path is "/"
+    }
+    let parent = if slash == 0 { &path[..1] } else { &path[..slash] };
+    Ok((parent, name))
+}
+
+/// Create a regular file at absolute `path`. Only tmpfs directories accept
+/// new files; every other directory is part of a read-only file system.
+pub fn vfs_create(path: &[u8]) -> Result<&'static mut Vnode, i32> {
+    let (parent, name) = split_parent(path)?;
+    let dir = vfs_resolve(parent)?;
+    if dir.mode & V_DIR != V_DIR {
+        return Err(ENOTDIR);
+    }
+    match dir.fs_type {
+        FsType::TmpFS => unsafe { crate::vfs::tmpfs::tmpfs_create(dir, name) },
+        _ => Err(EROFS),
+    }
+}
+
 //==============================================================================
 // vfs_init — initialise the VFS layer
 //==============================================================================
@@ -462,6 +539,17 @@ pub unsafe fn vfs_init() {
         }
     }
 
+    // Slot 2: "/tmp" → tmpfs (the only writable file system)
+    let tmp_root = crate::vfs::tmpfs::tmpfs_init();
+    if crate::vfs::mount::mount_add("/tmp", tmp_root, FsType::TmpFS, 0) == 0 {
+        if let Some(tmp_mnt) = crate::vfs::mount::mount_find(b"/tmp") {
+            crate::vfs::rootfs::TMP_DIR.mount = Some(tmp_mnt);
+        }
+    } else {
+        let mut serial = crate::serial::SerialPort::new();
+        serial.writestrs(&["VFS: WARNING — mount /tmp failed.\n"]);
+    }
+
     // 5. Register VFS syscalls (12-17)
     //    Note: syscall 11 is already mmap, so VFS uses 12-17.
     crate::syscall::register(12, sys_open);
@@ -479,6 +567,7 @@ pub unsafe fn vfs_init() {
     crate::syscall::register(25, sys_tcgetattr);
     crate::syscall::register(26, sys_tcsetattr);
     crate::syscall::register(27, sys_getcwd);
+    crate::syscall::register(31, sys_unlink);
 }
 
 //==============================================================================
@@ -493,16 +582,24 @@ fn sys_open(path: u64, flags: u64, mode: u64, _arg4: u64) -> u64 {
             Err(e) => return (-e as i64) as u64,
         };
 
-        // 2. Find NUL terminator to get actual path length
+        // 2. Find NUL terminator to get actual path length, and make the path
+        //    absolute against the caller's working directory.
         let path_len = buf.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
-        let path_slice = &buf[..path_len];
+        let (abs_buf, abs_len) = match current_absolute(&buf[..path_len]) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let path_slice = &abs_buf[..abs_len];
 
-        // 3. Resolve path to vnode. No mounted file system can create files
-        //    yet, so O_CREAT for a missing path reports a read-only file
-        //    system instead of a misleading "not found".
+        // 3. Resolve path to vnode. O_CREAT for a missing path creates the
+        //    file if its directory belongs to a writable file system (tmpfs);
+        //    elsewhere it reports a read-only file system.
         let vnode = match vfs_resolve(path_slice) {
             Ok(vn) => vn,
-            Err(ENOENT) if flags as u32 & O_CREAT != 0 => return (-EROFS as i64) as u64,
+            Err(ENOENT) if flags as u32 & O_CREAT != 0 => match vfs_create(path_slice) {
+                Ok(vn) => vn,
+                Err(e) => return (-e as i64) as u64,
+            },
             Err(e) => return (-e as i64) as u64,
         };
 
@@ -526,9 +623,16 @@ fn sys_open(path: u64, flags: u64, mode: u64, _arg4: u64) -> u64 {
         }
 
         // 5. Allocate OFT entry
+        let vnode_ptr = vnode as *mut Vnode;
         let oft_idx = match open_file::oft_alloc(vnode, flags as u32, mode as u32) {
             Ok(idx) => idx,
-            Err(e) => return (-e as i64) as u64,
+            Err(e) => {
+                // Balance the open op (tmpfs counts open descriptions).
+                if let Some(close_fn) = (*(*vnode_ptr).ops).close {
+                    let _ = close_fn(vnode_ptr);
+                }
+                return (-e as i64) as u64;
+            }
         };
 
         // 6. Find first free fd
@@ -572,6 +676,9 @@ fn sys_read_vfs(fd: u64, buf: u64, count: u64, _arg4: u64) -> u64 {
         if buf == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
         }
+        if !crate::process::user_range_ok(buf, count) {
+            return (-EFAULT as i64) as u64;
+        }
 
         let of = match open_file::oft_get(fd_entry as usize) {
             Some(of) => of,
@@ -606,6 +713,9 @@ fn sys_write_vfs(fd: u64, buf: u64, count: u64, _arg4: u64) -> u64 {
         if buf == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
         }
+        if !crate::process::user_range_ok(buf, count) {
+            return (-EFAULT as i64) as u64;
+        }
 
         let of = match open_file::oft_get(fd_entry as usize) {
             Some(of) => of,
@@ -618,13 +728,10 @@ fn sys_write_vfs(fd: u64, buf: u64, count: u64, _arg4: u64) -> u64 {
             None => return (-EBADF as i64) as u64,
         };
 
-        let write_fn = match (*(*vn).ops).write {
-            Some(f) => f,
-            None => return (-EBADF as i64) as u64,
-        };
-
-        let nwritten = write_fn(vn, buf as *const u8, count as usize, &mut (*of_ptr).offset);
-        nwritten as u64
+        match write_description(of_ptr, vn, buf as *const u8, count as usize) {
+            Some(n) => n as i64 as u64,
+            None => (-EBADF as i64) as u64,
+        }
     }
 }
 
@@ -684,6 +791,10 @@ fn sys_getdents(fd: u64, dirent: u64, count: u64, _arg4: u64) -> u64 {
         }
         if dirent == 0 || count == 0 {
             return (-EINVAL as i64) as u64;
+        }
+        let dirent_bytes = count.saturating_mul(core::mem::size_of::<open_file::Dirent>() as u64);
+        if !crate::process::user_range_ok(dirent, dirent_bytes) {
+            return (-EFAULT as i64) as u64;
         }
 
         let of = match open_file::oft_get(fd_entry as usize) {
@@ -756,6 +867,9 @@ fn sys_stat(path: u64, statbuf: u64, _arg3: u64, _arg4: u64) -> u64 {
         };
 
         // 4. Fill stat struct
+        if !crate::process::user_range_ok(statbuf, core::mem::size_of::<Stat>() as u64) {
+            return (-EFAULT as i64) as u64;
+        }
         let mut st: Stat = core::mem::zeroed();
         stat_from_vnode(&*vn, &mut st);
 
@@ -783,7 +897,7 @@ fn sys_fstat(fd: u64, statbuf: u64, _arg3: u64, _arg4: u64) -> u64 {
         if fd_entry < 0 {
             return (-EBADF as i64) as u64;
         }
-        if statbuf == 0 {
+        if statbuf == 0 || !crate::process::user_range_ok(statbuf, core::mem::size_of::<Stat>() as u64) {
             return (-EFAULT as i64) as u64;
         }
 
@@ -817,91 +931,107 @@ fn sys_fstat(fd: u64, statbuf: u64, _arg3: u64, _arg4: u64) -> u64 {
 
 fn sys_chdir(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
     unsafe {
-        // 1. Copy path from user space
         let buf = match cstr_from_user(path as *const u8, PATH_MAX) {
             Ok(b) => b,
             Err(e) => return (-e as i64) as u64,
         };
         let path_len = buf.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
-        let path_slice = &buf[..path_len];
 
-        // 2. Get current process cwd
-        let cwd = crate::process::process_mut(crate::process::current_pid()).cwd;
-        let cwd_len = cwd.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
-        let cwd_slice = &cwd[..cwd_len];
-
-        // 3. Resolve path
-        let vn = match vfs_resolve_relative(cwd_slice, path_slice) {
-            Ok(vn) => vn,
+        // Absolute, then canonical ("." / ".." / "//" removed), so getcwd
+        // always reports the directory itself rather than the route to it.
+        let (abs_buf, abs_len) = match current_absolute(&buf[..path_len]) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let (canon, canon_len) = match normalize_path(&abs_buf[..abs_len]) {
+            Ok(v) => v,
             Err(e) => return (-e as i64) as u64,
         };
 
-        // 4. Must be a directory
+        let vn = match vfs_resolve(&canon[..canon_len]) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
         if (*vn).mode & V_DIR == 0 {
             return (-ENOTDIR as i64) as u64;
         }
 
-        // 5. Build new cwd string
-        // If path is absolute, use it directly; otherwise, resolve canonical form
-        let is_absolute = !path_slice.is_empty() && path_slice[0] == b'/';
-        let new_cwd_buf: [u8; PATH_MAX];
-        let new_cwd_len: usize;
-
-        if is_absolute {
-            // Use the path directly
-            new_cwd_len = path_slice.len().min(PATH_MAX - 1);
-            new_cwd_buf = {
-                let mut c = [0u8; PATH_MAX];
-                let mut i = 0;
-                while i < new_cwd_len {
-                    c[i] = path_slice[i];
-                    i += 1;
-                }
-                c
-            };
-        } else {
-            // Relative path: concatenate cwd + "/" + path
-            let cwd_nul = cwd_len; // length without NUL
-            let _total = cwd_nul + 1 + path_slice.len().min(PATH_MAX - cwd_nul - 2);
-            new_cwd_buf = {
-                let mut c = [0u8; PATH_MAX];
-                let mut i = 0;
-                while i < cwd_nul {
-                    c[i] = cwd_slice[i];
-                    i += 1;
-                }
-                // Ensure trailing slash
-                if i > 0 && c[i-1] != b'/' {
-                    c[i] = b'/';
-                    i += 1;
-                }
-                let mut j = 0;
-                while j < path_slice.len() && i < PATH_MAX - 1 {
-                    c[i] = path_slice[j];
-                    i += 1;
-                    j += 1;
-                }
-                c
-            };
-            new_cwd_len = {
-                let mut len = 0;
-                while len < PATH_MAX && new_cwd_buf[len] != 0 {
-                    len += 1;
-                }
-                len
-            };
-        }
-
-        // 6. Update process cwd (write into the process's cwd buffer)
         let proc = crate::process::process_mut(crate::process::current_pid());
-        let mut i = 0;
-        while i < new_cwd_len && i < PATH_MAX - 1 {
-            proc.cwd[i] = new_cwd_buf[i];
-            i += 1;
-        }
-        proc.cwd[i] = 0; // NUL-terminate
-
+        proc.cwd[..canon_len].copy_from_slice(&canon[..canon_len]);
+        proc.cwd[canon_len] = 0;
         0
+    }
+}
+
+/// Canonical form of an absolute path: no ".", "..", empty components or
+/// trailing slash. ".." at the root stays at the root. The result is shorter
+/// than PATH_MAX so it always fits a NUL-terminated cwd buffer.
+pub fn normalize_path(path: &[u8]) -> Result<([u8; PATH_MAX], usize), i32> {
+    let mut out = [0u8; PATH_MAX];
+    let mut len = 0usize;
+    for component in path.split(|&b| b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => {
+                while len > 0 && out[len - 1] != b'/' {
+                    len -= 1;
+                }
+                len = len.saturating_sub(1); // drop the separator too
+            }
+            name => {
+                if len + 1 + name.len() >= PATH_MAX {
+                    return Err(ENAMETOOLONG);
+                }
+                out[len] = b'/';
+                out[len + 1..len + 1 + name.len()].copy_from_slice(name);
+                len += 1 + name.len();
+            }
+        }
+    }
+    if len == 0 {
+        out[0] = b'/';
+        len = 1;
+    }
+    Ok((out, len))
+}
+
+//==============================================================================
+// unlink(31) — remove a file name
+//==============================================================================
+
+fn sys_unlink(path: u64, _arg2: u64, _arg3: u64, _arg4: u64) -> u64 {
+    unsafe {
+        let buf = match cstr_from_user(path as *const u8, PATH_MAX) {
+            Ok(b) => b,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let path_len = buf.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
+        let (abs_buf, abs_len) = match current_absolute(&buf[..path_len]) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let abs = &abs_buf[..abs_len];
+
+        // The target must exist; directories are never unlinked.
+        let target = match vfs_resolve(abs) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
+        if target.mode & V_DIR == V_DIR {
+            return (-EISDIR as i64) as u64;
+        }
+        if target.fs_type != FsType::TmpFS {
+            return (-EROFS as i64) as u64;
+        }
+        let (parent, name) = match split_parent(abs) {
+            Ok(v) => v,
+            Err(e) => return (-e as i64) as u64,
+        };
+        let dir = match vfs_resolve(parent) {
+            Ok(vn) => vn,
+            Err(e) => return (-e as i64) as u64,
+        };
+        (crate::vfs::tmpfs::tmpfs_unlink(dir, name) as i64) as u64
     }
 }
 
@@ -917,8 +1047,8 @@ fn sys_getcwd(buf: u64, size: u64, _arg3: u64, _arg4: u64) -> u64 {
         // 2. Find the NUL terminator to determine the actual cwd length
         let cwd_len = proc.cwd.iter().position(|&b| b == 0).unwrap_or(255);
 
-        // 3. If buf is NULL, return -EFAULT
-        if buf == 0 {
+        // 3. If buf is NULL or not a user buffer of `size` bytes, return -EFAULT
+        if buf == 0 || !crate::process::user_range_ok(buf, size) {
             return (-EFAULT as i64) as u64;
         }
 

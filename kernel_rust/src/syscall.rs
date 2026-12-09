@@ -77,6 +77,9 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
     if fd as usize >= MAX_FDS || buf == 0 || len == 0 {
         return 0;
     }
+    if !crate::process::user_range_ok(buf, len) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
+    }
     let pid = current_pid();
     let proc = process_mut(pid);
     let oft_idx = proc.fd_table.fds[fd as usize];
@@ -91,13 +94,11 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
             Some(ref mut vn) => *vn as *mut crate::vfs::Vnode,
             None => return 0,
         };
-        match (*(*vnode).ops).write {
-            Some(write_fn) => {
-                // Negative results are errno values (-EAGAIN after blocking,
-                // -EPIPE for a pipe without readers) and pass through.
-                let nwritten = write_fn(vnode, buf as *const u8, len as usize, &mut (*of).offset);
-                nwritten as i64 as u64
-            }
+        // Negative results are errno values (-EAGAIN after blocking, -EPIPE
+        // for a pipe without readers, -ENOSPC/-EFBIG from tmpfs) and pass
+        // through.
+        match crate::vfs::write_description(of, vnode, buf as *const u8, len as usize) {
+            Some(nwritten) => nwritten as i64 as u64,
             None => 0,
         }
     }
@@ -109,6 +110,9 @@ fn sys_write(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
 fn sys_read(fd: u64, buf: u64, len: u64, _: u64) -> u64 {
     if fd as usize >= MAX_FDS || buf == 0 || len == 0 {
         return u64::MAX;
+    }
+    if !crate::process::user_range_ok(buf, len) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
     }
     let pid = current_pid();
     let proc = process_mut(pid);
@@ -166,6 +170,10 @@ fn sys_uname(buf: u64, _: u64, _: u64, _: u64) -> u64 {
     let machine: [u8; 7] = *b"x86_64\0";
     let domainname: [u8; 6] = *b"VIBIX\0";
 
+    // struct utsname: six 65-byte fields.
+    if !crate::process::user_range_ok(buf, 6 * 65) {
+        return (-(crate::vfs::EFAULT as i64)) as u64;
+    }
     unsafe {
         core::ptr::copy_nonoverlapping(sysname.as_ptr(), buf as *mut u8, sysname.len());
         core::ptr::copy_nonoverlapping(nodename.as_ptr(), (buf + 65) as *mut u8, nodename.len());

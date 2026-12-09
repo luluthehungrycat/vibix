@@ -369,6 +369,7 @@ CHECKLIST = {
     "  [OK] VFS/legacy fd errors":       "VFS and legacy fd error conventions",
     "  [OK] lseek/getdents/TTY fd errors": "VFS lseek/getdents/TTY fd errors",
     "  [OK] dup2 replacement/refcount":  "Dup2 replacement and refcount survival",
+    "  [OK] kernel and unmapped buffers rejected (EFAULT)": "User buffer validation",
     "User Test End":                      "Userspace test suite end",
 }
 

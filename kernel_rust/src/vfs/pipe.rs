@@ -210,6 +210,10 @@ pub fn sys_pipe(pipefd: u64) -> i64 {
     if pipefd == 0 {
         return -(EINVAL as i64);
     }
+    // Checked before anything is allocated, so a bad pointer leaks nothing.
+    if !crate::process::user_range_ok(pipefd, 8) {
+        return -(crate::vfs::EFAULT as i64);
+    }
 
     unsafe {
         //==========================================================================

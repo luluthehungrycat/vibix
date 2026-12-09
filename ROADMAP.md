@@ -95,6 +95,21 @@ alarm, syslog, times, uname, uptime
   redirection, clear errors for `> /tmp/x` and missing input files, Ctrl-D end of file and respawn,
   and the free-page leak check.
 
+### Milestone 2: writable in-memory files (2026-12-08)
+- `/tmp` is a tmpfs: one flat directory of regular files backed by physical pages (32 files,
+  256 KiB per file, 2 MiB in total; `ENOSPC`/`EFBIG` beyond that). `open` creates (`O_CREAT`),
+  truncates (`O_TRUNC`) and appends (`O_APPEND`, honoured by both write syscalls); relative paths
+  resolve against the working directory. New `unlink` (31); `chdir` stores a canonical path.
+  A file's pages are freed on truncation, or once it is unlinked and closed.
+- Everything outside `/tmp` stays read-only (`EROFS`); directories give `EISDIR`.
+- VISH `cd` works on VIBIX (kernel `chdir`, `PWD` from `getcwd`); GVIBU ships `rm [-f]`.
+- Acceptance (KVM and TCG): `>` creates, `>>` appends, `>` truncates, `<` and `cat FILE` read back,
+  a 12 000-byte (three-page) file from `yes | head -n 6000 > /tmp/big`; the kernel's reap lines show
+  the two files holding exactly 4 pages and `rm` returning all of them (negative control: with
+  page release disabled the check fails, 64790 → 64786). `cd /tmp`, relative redirects and
+  relative paths in children; a file outlives the shell that wrote it; errors for `> /etc/x`,
+  `> /tmp`, `rm /etc/motd`, `rm /tmp`, `cd /etc/motd`.
+
 ### Tests
 - `make test` — 25 required integration markers (as defined by `test_kernel.py`)
 - `make test_vibit` — 7 VIBIT init/shell fork/exec/blocking-read checks
@@ -120,15 +135,16 @@ alarm, syslog, times, uname, uptime
 ## 🧭 Userspace milestones (in order)
 
 1. ~~**Pipelines and redirection**~~ — done 2026-12-07 (see "Milestone 1" above).
-2. **Writable in-memory files** — a tmpfs-style writable VFS layer (`/tmp`) so `>` can create
-   files; then `O_CREAT`/`O_TRUNC`/`O_APPEND` get real semantics.
+2. ~~**Writable in-memory files**~~ — done 2026-12-08 (see "Milestone 2" above).
 3. **Minimal editor** — line or screen editor using raw tty mode.
 4. **Persistent block storage** — virtio-blk or ATA driver plus a simple on-disk filesystem.
 5. **Terminal MVP** — raw-mode line editing with history in VISH (TCSETS is a no-op today, so VISH
    reads cooked lines), job control basics, `PATH` utilities.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
-Known gaps after milestone 1: shell builtins cannot run inside multi-stage pipelines; no `<<`
+Known gaps after milestone 2: tmpfs has no subdirectories (`mkdir`), no `ls` command yet (the
+kernel's `getdents` lists `/tmp`), no `rename`/`O_EXCL`, and its pages must come from the low 32 MiB
+the kernel identity-maps. Shell builtins cannot run inside multi-stage pipelines; no `<<`
 here-documents; only `2>&1` and `>&2` descriptor duplications; a pipeline cannot be interrupted
 with Ctrl-C unless a stage reads the tty (SIGINT goes to the blocked tty reader only); the std
 GVIBU `printenv` still prints an empty line for an unset variable (the VIBIX one is fixed).
