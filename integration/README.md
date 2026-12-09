@@ -10,6 +10,42 @@ python3 integration/build.py
 python3 integration/acceptance.py --accel kvm
 ```
 
+## Pinned build from a clean checkout
+
+`build.py --pinned` builds exactly the commits in `pins.json`, not whatever the
+sibling checkouts happen to have checked out:
+
+```sh
+git clone https://github.com/luluthehungrycat/vibix
+git clone https://github.com/luluthehungrycat/vibit
+git clone https://github.com/luluthehungrycat/vish
+git clone https://github.com/luluthehungrycat/gvibu
+cd vibix && git checkout <vibix ref>          # pins.json lives in this commit
+(cd ../vibit && git fetch origin)              # pinned commits must be fetched,
+(cd ../vish  && git fetch origin)              # not checked out
+(cd ../gvibu && git fetch origin)
+python3 integration/build.py --pinned
+python3 integration/acceptance.py --accel kvm  # or tcg
+```
+
+- vibix must be clean (no modified or untracked files); its HEAD is the kernel
+  and integration revision. Every repo is exported with `git archive` to
+  `out/src/<repo>` and built there, so local edits, untracked files and build
+  leftovers in the checkouts cannot leak in. A pin that is not fetched fails
+  the build with a `git fetch?` hint.
+- `out/build-record.json` (schema 2, `"mode": "pinned"`) records each commit,
+  tool versions and SHA-256 of every artifact, the initramfs and the kernel.
+- Two pinned builds of the same commits produce byte-identical `vibix.elf`
+  and `initramfs.tar`, including from different `--out` directories.
+- Tools: `nasm`, `make`, `cargo +stable` with the `x86_64-unknown-none` target,
+  Python 3.12+ (`tarfile` extraction filter), QEMU for the test. Verified with
+  NASM 3.02 and rustc/cargo 1.96.0.
+  Cargo runs `--offline`/`--locked`, so the crates in each `Cargo.lock` must be
+  in the local cargo cache; tool versions are recorded but not pinned.
+- Ownership: this target builds a development image for these tests. A release
+  image and its packaging belong to a separate integration owner (see #14);
+  pins here are the input such a repo would consume.
+
 - `manifest.json` names the sibling repos (`../vibit`, `../vish`, `../gvibu`), the
   build command and output of each artifact, and where it goes in the initramfs
   (the GVIBU multicall ELF is installed as `true`, `false`, `echo`, `printenv`,
