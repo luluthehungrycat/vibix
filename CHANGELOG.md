@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-09 (night): boot race between the first tick and the first switch
+
+### Kernel (branch `claude/boot-irq-race`)
+- About 1 boot in 40 under TCG died with a ring-0 page fault at RIP 0x100006 (inside the
+  Multiboot header) right after "Starting scheduler". `start_scheduler` ran with interrupts
+  on: a timer tick after `CURRENT_PID` named init saved the boot stack as init's
+  `kernel_rsp`, and the switch then resumed that stale frame. It now runs with interrupts
+  off; init's frame (IF set) turns them on at `iretq`.
+- Evidence: 2 of 78 TCG boots of main faulted, 0 of 120 with the fix. With a spin delay
+  widening the window, 12 of 12 boots fault without the fix and 0 of 12 with it.
+
+### Integration
+- On a fatal marker (`VIBIX: EXCEPTION`, ...) the harness reads the serial line for one more
+  second before failing, so the register dump reaches the log (it used to stop at the marker).
+
 ## 2026-12-09 (night, last): open-unlink and full-disk tests; echo write errors
 
 ### Integration

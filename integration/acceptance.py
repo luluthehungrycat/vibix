@@ -160,6 +160,20 @@ class Guest:
         text = self.text
         for marker in FATAL:
             if marker in text:
+                # Keep the rest of the report (registers, fault address) for
+                # the serial log before giving up.
+                end = time.monotonic() + 1.0
+                while not self.eof and time.monotonic() < end:
+                    for key, _ in self.selector.select(0.1):
+                        try:
+                            chunk = key.fileobj.recv(65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            self.eof = True
+                            self.selector.unregister(self.conn)
+                            break
+                        self.output.extend(chunk)
                 raise Failure(f"guest reported fatal condition: {marker!r}")
         if not self.expect_shutdown:
             if self.eof:
