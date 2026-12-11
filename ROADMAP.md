@@ -215,6 +215,9 @@ alarm, syslog, times, uname, uptime
    only (no `-r`, modes or links); `grep` patterns are literals with `.`, `*`, `^`, `$` (no
    brackets, groups, `-E`), lines up to 4096 bytes; `env` prints (with `-i` and `NAME=value`)
    but cannot run a command; `tail` keeps the newest 256 KiB of input; `ps` takes no options.
+   2026-12-11: release candidate (vibix#14 gate 5): every gate PASS on the pinned build of the
+   merged mains; `docs/WALKTHROUGH.md` is a 20-minute tour checked against the guest by
+   `integration/walkthrough.py`. Known limits of the RC are in `integration/MVP_CHECKPOINT.md`.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
 Known gaps after milestone 2: tmpfs has no `O_EXCL`, and its pages must come from the low 32 MiB

@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-11 (gate 5): release-candidate acceptance and walkthrough
+
+### Docs (branch `claude/gate5-rc`)
+- `docs/WALKTHROUGH.md`: a 20-minute tour a person types at the VIBIX prompt: build with
+  `build.py --pinned`, make a `/data` disk, boot with `-serial mon:stdio` (Ctrl-C goes to the
+  guest; Ctrl-A X leaves QEMU), the boot lines, `echo`/`printenv`/`ls`/`cat`, history, `$?`,
+  `export` and expansion, files in `/tmp` (`cp`, `mv`, `grep`, errors), pipelines with their
+  exit statuses (141 for `yes`), the editor, Ctrl-C (130 for every stage), `ps`, `/data`
+  across a power-off, `poweroff`.
+- README links it; ROADMAP item 5 records the release candidate.
+- Review notes from gate 4, worded more exactly here: in a nested VISH that leads a pipeline,
+  Ctrl-C while one of its jobs runs ends only that job, while Ctrl-C at its idle prompt ends it
+  and the rest of the outer pipeline (130 each); a stage refused because the readiness pipe
+  could not be made has status 126, and the pipeline's status is still its last stage's.
+
+### Integration
+- `integration/walkthrough.py` checks the document: it boots the kernel twice on one fresh
+  disk, types every `vish$` line and compares output and exit statuses (`[exit …]`, else all
+  0), drives the editor with the listed keys, finds the boot lines, and requires `poweroff`
+  to end each boot. It then runs the document's own QEMU command in a pseudo-terminal: boot
+  to the prompt, Ctrl-C reaches VIBIX (status 130) and QEMU keeps running, `poweroff` ends
+  QEMU with status 0. Negative controls: a wrong output line or a wrong exit status in a copy
+  of the document fails (`--doc`).
+- Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
+- RC evidence: two pinned builds byte-identical (`vibix.elf` 3a6a448e…, `initramfs.tar`
+  5ab504ff…, the same bytes as the reviewed #28 pins); acceptance KVM + TCG PASS, 488
+  external commands; walkthrough KVM + TCG PASS (43 commands, 2 boots, console check);
+  `make test`, `test_vibit`, `test_tty_sigint` (3/3), `test_elf_rollback`,
+  `test_exec_argv_env`, `test_vibit_rust`, `test_vibit_rust_shell`: rc 0.
+
 ## 2026-12-11 (gate 4): native cp, pwd, env, grep, tail, ps
 
 ### Kernel (branch `claude/proc-list`)
@@ -103,13 +133,13 @@
   (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
   stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
   behind a dead foreground group).
-- Review round 3 (vish a8417d7): without the readiness pipe a job is no longer started
-  (status 126) instead of falling back to an order that could hand the terminal to a child
+- Review round 3 (vish a8417d7): without the readiness pipe a stage is no longer started
+  (status 126 for that stage) instead of falling back to an order that could hand the terminal to a child
   still ignoring SIGINT. Limit, documented: a terminal VISH that *leads* a pipeline
   (`vish > /dev/ttyS0 | yes > /dev/null`) cannot tell that from being started alone, so it
-  gives its own jobs their own groups; Ctrl-C at its prompt reaches only those, and the later
-  stages run until it exits, after which Ctrl-C ends them (acceptance checks this), as in
-  other job-control shells.
+  gives its own jobs their own groups; Ctrl-C while one of its jobs runs reaches only that
+  job, Ctrl-C at its idle prompt ends it and the later stages, and after `exit` Ctrl-C ends
+  the later stages (acceptance checks this), as in other job-control shells.
 - Review round 3 (vish 5df26f9): a first stage killed by Ctrl-C before its `setpgid` closed
   the readiness pipe, and the shell took its PID as the job's group although the group never
   existed; later stages stayed in the shell's group and the next Ctrl-C killed the shell. The
