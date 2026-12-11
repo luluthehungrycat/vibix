@@ -4,6 +4,29 @@ A Unixoid kernel for x86-64, written in Rust + NASM assembly.
 
 ---
 
+## Cross-stack product milestones (proposed)
+
+These milestones describe the integrated VIBIX/VIBIT/VISH/GVIBU product, not just kernel feature completion. Existing kernel milestones and OpenSpec contracts remain in force. See [terminal MVP tracking issue #14](https://github.com/luluthehungrycat/vibix/issues/14) for the release acceptance checklist. Local development progress must not be presented as merged or release-verified.
+
+| Milestone | Outcome | Gate |
+|---|---|---|
+| M0 — Interactive terminal MVP | A usable QEMU terminal OS with persistent data, native utilities and recoverable errors | Pinned four-repo build, repeatable KVM/TCG acceptance, documented manual walkthrough and reviewable changes |
+| M1 — Native SDK and C runtime | Host cross-builds produce native static VIBIX ELF programs | Documented ABI, startup/exit, linker layout, allocator, errno, stdio, filesystem/process calls and conformance probes |
+| M2 — Programmable OS | Native interpreter and basic C compilation | Minimal static CPython builds/runs scripts, REPL and file I/O; small host-side C compiler emits runnable native ELF; optional native compiler port after SDK |
+| M3 — Graphical desktop foundation | Userspace graphical session, terminal and simple applications | Safe framebuffer mapping, input events, surface ownership, software compositing and process isolation; keyboard/mouse interaction |
+| M4 — Self-hosted development | Edit, compile and execute a small C program entirely inside VIBIX | Native compiler, linker or direct ELF emission, headers/runtime, reproducible on-target test |
+
+M1–M4 are proposed sequencing, not release dates or claims of implementation. M3 can proceed independently of M2 once its own kernel/runtime prerequisites exist; avoid expanding M0 to include it.
+
+### Post-terminal design directions
+
+- **SDK/libc:** keep kernel syscall ABI distinct from userspace C ABI. Reconcile startup registers/stack, ELF segments, fd inheritance and error semantics; evaluate adapting a small existing libc versus maintaining a subset. Add static CRT/linker and a host cross-toolchain first. Do not promise Linux binary compatibility.
+- **CPython:** inventory required POSIX/libc facilities against a pinned upstream version; cross-compile with a matching host build interpreter, configure cache answers backed by actual probes, and start with static modules, minimal standard library and native REPL/script/file tests. Account for filesystem size/path limits and runtime memory. Threads, sockets, dynamic extensions and broad stdlib parity are separate gates; MicroPython is an optional smaller intermediate milestone.
+- **Compiler:** a compiler implemented in C or Rust that accepts a subset of C is distinct from a Rust compiler. Begin with host-side direct x86-64 ELF emission or an existing backend; validate arithmetic, branches, functions, pointers, calls and runtime ABI against execution in VIBIX. Evaluate chibicc/TinyCC or other suitable references and licensing before choosing a port. Native self-hosting is a later milestone.
+- **Desktop:** reuse existing framebuffer/keyboard foundations only through documented userspace interfaces. Start with a simple software-rendered compositor/window manager, input routing, terminal application and isolation tests; avoid committing to X11/Wayland, GPU acceleration or a full widget toolkit prematurely.
+
+---
+
 ## ✅ Done
 
 ### Core Infrastructure
