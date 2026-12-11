@@ -205,19 +205,31 @@ alarm, syslog, times, uname, uptime
 4. ~~**Persistent block storage**~~ — first slice done 2026-12-09: ATA PIO + VBFS at `/data`
    (see "Milestone 4" above). `rename` added 2026-12-09. Still missing: a journal,
    virtio-blk, a guest-side `mkfs`, more than 126 files, booting the root file system from disk.
-5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08); job
-   control basics and `PATH` utilities remain.
+5. **Terminal MVP** — raw-mode line editing with history in VISH is done (2026-12-08).
+   2026-12-09: each pipeline is a process group in the terminal's foreground, so Ctrl-C stops
+   every stage and leaves the shell running; VISH expands `$NAME`, `${NAME}` and `$?`; PATH
+   is read on every lookup. Job control (`&`, `jobs`, `fg`, `bg`, Ctrl-Z) is deferred, see
+   "Process groups and job control" below. `PATH` utilities (cp, pwd, grep, tail, ps) remain.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
 Known gaps after milestone 2: tmpfs has no `O_EXCL`, and its pages must come from the low 32 MiB
 the kernel identity-maps. Shell builtins cannot run inside multi-stage pipelines; no `<<`
-here-documents; only `2>&1` and `>&2` descriptor duplications; a pipeline cannot be interrupted
-with Ctrl-C unless a stage reads the tty (SIGINT goes to the blocked tty reader only); the std
+here-documents; only `2>&1` and `>&2` descriptor duplications; the std
 GVIBU `printenv` still prints an empty line for an unset variable (the VIBIX one is fixed).
 
 ---
 
 ## 📋 Short Tasks (Next)
+
+### Known bugs (found 2026-12-09, not fixed yet)
+- **nanosleep (5) hangs the system.** It busy-waits for PIT ticks inside the syscall, where
+  interrupts are masked (FMASK clears IF), so the tick count never moves and the only CPU
+  spins forever. Nothing in VIBIT, VISH or GVIBU calls it today; a `sleep` command needs it
+  fixed first (block the caller until a wake tick instead of spinning).
+- **Kernel heap high-water.** The first run of each new kind of command leaves 80 bytes of
+  kernel heap unavailable for good (`true`, `false`, `fds`, `edit`, ...); repeats of a
+  command are byte-stable (100 launch/wait cycles, repeated jobs). Cause not yet traced
+  (allocator remnant or a lazily created table).
 
 ### Follow-up OpenSpec changes from PR #8 review
 - **TTY foreground SIGINT** (`fix-tty-sigint-foreground-reader`): completed foreground-reader routing,
@@ -270,9 +282,16 @@ GVIBU `printenv` still prints an empty line for an unset variable (the VIBIX one
 - Test with allocation, access, and deallocation
 
 ### Process groups and job control
-- Foreground process group for TTY
-- TTY signals (SIGINT via Ctrl+C, SIGTSTP via Ctrl+Z)
-- Shell job control (bg, fg, jobs)
+- ~~Foreground process group for TTY; SIGINT via Ctrl+C to the whole group~~ — done 2026-12-09
+  (setpgid 36, getpgid 37, ioctl TIOCSPGRP/TIOCGPGRP; VISH makes each pipeline one group).
+- Deferred: SIGTSTP via Ctrl+Z, background jobs (`&`), `jobs`/`fg`/`bg`. Stopping needs a
+  Stopped process state, SIGCONT, `waitpid` reporting stopped children (WUNTRACED), and
+  SIGTTIN/SIGTTOU for background readers of the tty; none of that exists yet.
+  Safe behaviour today (acceptance-tested): Ctrl+Z stops nothing and the foreground job keeps
+  running until it ends or Ctrl+C reaches it; `&` is not
+  special in VISH, so a trailing `&` is passed to the program as an argument and the job
+  still runs in the foreground, where Ctrl+C reaches it; the shell never leaves a child
+  unreaped because it waits for every stage before the next prompt.
 
 ---
 

@@ -1,5 +1,89 @@
 # Changelog
 
+## 2026-12-09 (night, gate 3): process groups, Ctrl-C per job, shell parameters
+
+### Kernel (branch `claude/pgrp-sigint`)
+- Process groups: `setpgid` (36), `getpgid` (37), ESRCH (3). fork inherits the group; PID 1
+  is group 1. ioctl TIOCSPGRP/TIOCGPGRP (0x5410/0x540F) set and read the terminal's
+  foreground group.
+- Ctrl-C with a live foreground group sends SIGINT to every member and wakes the blocked
+  ones, so a pipeline whose stages read pipes or nothing (`yes | head -n 999999999 > /dev/null`)
+  stops; before, only a stage blocked on the tty was signalled and such a job ran forever.
+  Without a foreground group the old rule (SIGINT to the blocked tty reader) still applies.
+- A group exists while it has an unreaped member: a pipeline's first stage that exits before
+  the next stage is forked (a zombie the shell has not reaped) no longer makes the later
+  stages' `setpgid` fail, which left them in the shell's group where Ctrl-C could not reach
+  them (`true | yes > /dev/null`). Found by review; `/bin/pgjoin` reproduces it
+  deterministically (`leader ok join err group other` before, `... join ok group same` after).
+- Review (round 1, GPT-6.2 Sol): a later stage could not move itself into its first stage's
+  group (the leader is its sibling, not its child), so until the shell's own `setpgid` ran
+  it sat in the shell's group. `setpgid` now lets a process that moves itself join a group
+  with a sibling (same parent, not PID 1's children). `/bin/pgjoin` checks it (`self ok`;
+  `self err` without the rule).
+- Review (round 1): a foreground reader that handled the Ctrl-C itself (input polled inside
+  its own `read()`) got SIGINT while running, then blocked and slept through it until another
+  key. `read()` now returns -EAGAIN when the caller has a signal pending, so it is delivered.
+  New `test_tty_sigint` case `running-reader` (fails without the check).
+- `/bin/pgjoin` no longer depends on timing: pipes hold the leader alive until its group
+  exists, prove it has exited (EOF) before the join, and hold the second child alive through
+  `getpgid`. The zombie-excluding control still fails (`join err group other self err`).
+- Review (round 2): the -EAGAIN return also fired for a signal the kernel defers while a
+  handler runs, so a reader inside a handler would retry `read()` forever instead of
+  blocking. It now fires only when the next syscall entry acts on a pending signal
+  (`signal::acts_at_next_syscall`). New `test_tty_sigint` case `deferred-signal` (fails with
+  the round-1 check).
+
+### VISH (branch `claude/job-pgrp`)
+- Review fixes: the shell ignores SIGINT from `fork` until the job owns the terminal, so a
+  Ctrl-C in that window loses the keypress instead of killing the shell (`/bin/sigign` shows
+  the kernel drops a SIGINT raised while ignored); a VISH whose stdin is not a terminal
+  (`echo 'yes > /dev/null' | vish`) keeps its inherited group and makes none, so Ctrl-C
+  reaches it and its children (before: the job ran on, acceptance timed out).
+- Review round 2 (vish 1f28c74): the forked child restores SIGINT and joins its group before
+  the shell makes that group foreground (a readiness pipe orders it), so no Ctrl-C reaches
+  a child that still ignores it; a terminal VISH that is a later stage of the foreground job
+  (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
+  stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
+  behind a dead foreground group).
+- Review round 3 (vish a8417d7): without the readiness pipe a job is no longer started
+  (status 126) instead of falling back to an order that could hand the terminal to a child
+  still ignoring SIGINT. Limit, documented: a terminal VISH that *leads* a pipeline
+  (`vish > /dev/ttyS0 | yes > /dev/null`) cannot tell that from being started alone, so it
+  gives its own jobs their own groups; Ctrl-C at its prompt reaches only those, and the later
+  stages run until it exits, after which Ctrl-C ends them (acceptance checks this), as in
+  other job-control shells.
+- Review round 3 (vish 5df26f9): a first stage killed by Ctrl-C before its `setpgid` closed
+  the readiness pipe, and the shell took its PID as the job's group although the group never
+  existed; later stages stayed in the shell's group and the next Ctrl-C killed the shell. The
+  shell now takes the group only if `getpgid(pid) == pid`; otherwise the next stage starts
+  it. Probe with a widened window (`true | yes > /dev/null`, Ctrl-C twice): before, VIBIT
+  respawned the shell; after, both stages exit 130 and the shell prompts.
+- Each pipeline is one process group made the foreground for its lifetime (except the limit
+  above for a nested shell leading a pipeline); the shell takes
+  the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
+  shell keeps running.
+- `$NAME`, `${NAME}` and `$?` are expanded outside single quotes, without word splitting;
+  `${` with a bad name is a "bad substitution" parse error (status 2), an unset variable as a
+  redirection target is "ambiguous redirect".
+
+### Integration
+- New steps: parameters and quoting (`$?` after a failure, after a parse error, values with
+  spaces and `|`), PATH changes (`export PATH=/nowhere` makes `echo` not found, `$PATH:/bin`
+  restores it), Ctrl-C of 2- and 3-stage jobs with constant page count, Ctrl-Z and a trailing
+  `&` leave the job in the foreground (job control is deferred, see ROADMAP).
+- `/bin/fds` probe (`integration/fds.asm`) prints a child's open descriptors: `0 1 2` alone,
+  in pipelines and under redirections. Negative controls: without exec closing descriptors
+  above 2 the run fails with `'fds | cat': got ['0 1 2 3 4']`; the previous VISH (no
+  process groups) with the new kernel times out on the first Ctrl-C of `yes | head`.
+- `/bin/pgjoin` probe (`integration/pgjoin.asm`) and Ctrl-C of jobs whose first stages end
+  on their own (`true | yes`, `true | true | yes | cat`, four repeats each). Free pages must
+  not drift across repeats and the kernel heap must match exactly across the job section
+  (the long-lived shell may grow by a page across different jobs, so pages are not compared
+  across them).
+- Found on the way, not fixed (ROADMAP "Known bugs"): `nanosleep` hangs the system; the
+  first run of each new command keeps 80 bytes of kernel heap.
+- KVM: `PASS: 389 external commands`.
+
 ## 2026-12-09 (night): boot race between the first tick and the first switch
 
 ### Kernel (branch `claude/boot-irq-race`)

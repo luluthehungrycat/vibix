@@ -120,6 +120,17 @@ pub enum SignalResult {
 // paths (which have an iretq frame to modify) handle delivery.
 //==============================================================================
 
+/// Whether `check_signals_syscall` would act on a pending signal of `proc`
+/// (drop, kill or schedule a handler) rather than leave it pending: while a
+/// handler runs only SIGKILL is taken.
+pub fn acts_at_next_syscall(proc: &crate::process::Process) -> bool {
+    if proc.in_signal {
+        proc.sig_pending & (1 << SIGKILL) != 0
+    } else {
+        proc.sig_pending != 0
+    }
+}
+
 pub fn check_signals_syscall(pid: u64) -> SignalResult {
     if pid == 0 || pid == 2 {
         return SignalResult::None;
