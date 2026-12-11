@@ -22,6 +22,10 @@ per-process fd table with /dev/ttyS0 for fd 0/1/2, per-process PML4 page tables,
 (IDT, PIC, PIT at 100 Hz), VBE framebuffer, PMM, KMM, keyboard driver, GDT with
 Ring 3/TSS — all built in Rust (stable, no_std).**
 
+**Try it:** [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md) is a 20-minute tour of the
+terminal OS release candidate (build, boot, shell, files, pipelines, editor, Ctrl-C, `ps`,
+persistent `/data`, power-off); every output in it is checked against a real guest.
+
 ---
 
 ## Architecture
