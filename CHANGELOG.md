@@ -28,7 +28,12 @@
   shell's child in its own group; in `ps | cat` both stages are the shell's children in the
   first stage's group (the second may still carry the shell's name if it has not exec'd yet;
   this was observed under KVM).
-- `ls /bin` lists the six new names. KVM: PASS, 451 external commands (389 before).
+- `ls /bin` lists the six new names.
+- Review findings fixed in GVIBU 49579e1, each with a guest case that fails on 593260d:
+  `yes | head -n 131073 | tail -n 131072 | wc -l` (window cut right after a newline;
+  before: `tail: stdin: last lines exceed 256 KiB`, `0`) and `cp /dev/zero z` (before: copied
+  until `File too large`). A read error no longer leaks one file's bytes into the next file's
+  `tail` (host test).
 
 ## 2026-12-09 (night, gate 3): process groups, Ctrl-C per job, shell parameters
 

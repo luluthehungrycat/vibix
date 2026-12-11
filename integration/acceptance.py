@@ -632,6 +632,7 @@ def scenario(guest: Guest, log):
     check_external(guest, "cp keep /etc/keep", ["cp: cannot create '/etc/keep': Read-only file system"], 1, seen)
     check_external(guest, "cp keep motd e", ["cp: target 'e' is not a directory"], 1, seen)
     check_external(guest, "cp keep", ["cp: missing destination file operand after 'keep'"], 1, seen)
+    check_external(guest, "cp /dev/zero z", ["cp: '/dev/zero' is not a regular file"], 1, seen)
     # 60000 bytes: many 4 KiB chunks.
     check_pipeline(guest, "yes | head -n 30000 > big", [], [141, 0], seen)
     check_external(guest, "cp big d/big", [], 0, seen)
@@ -654,6 +655,9 @@ def scenario(guest: Guest, log):
     check_pipeline(guest, "cat big | tail -n 2", ["y", "y"], [0, 0], seen)
     check_pipeline(guest, "yes | head -n 150000 | wc -c", [" 300000"], [141, 0, 0], seen)
     check_pipeline(guest, "yes | head -n 150000 | tail -n 3", ["y", "y", "y"], [141, 0, 0], seen)
+    # 262146 bytes: the 256 KiB window drops exactly the first line, so it holds the last
+    # 131072 lines whole (review finding: this used to be reported as too long).
+    check_pipeline(guest, "yes | head -n 131073 | tail -n 131072 | wc -l", [" 131072"], [141, 0, 0, 0], seen)
     check_external(guest, "tail -n x keep", ["tail: invalid number of lines"], 1, seen)
     check_external(guest, "rm big d/big d/keep d/motd motd", [], 0, seen)
     check_external(guest, "rmdir d", [], 0, seen)
