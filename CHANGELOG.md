@@ -15,8 +15,18 @@
   stages' `setpgid` fail, which left them in the shell's group where Ctrl-C could not reach
   them (`true | yes > /dev/null`). Found by review; `/bin/pgjoin` reproduces it
   deterministically (`leader ok join err group other` before, `... join ok group same` after).
+- Review (round 1, GPT-6.2 Sol): a later stage could not move itself into its first stage's
+  group (the leader is its sibling, not its child), so until the shell's own `setpgid` ran
+  it sat in the shell's group. `setpgid` now lets a process that moves itself join a group
+  with a sibling (same parent, not PID 1's children). `/bin/pgjoin` checks it (`self ok`;
+  `self err` without the rule).
 
 ### VISH (branch `claude/job-pgrp`)
+- Review fixes: the shell ignores SIGINT from `fork` until the job owns the terminal, so a
+  Ctrl-C in that window loses the keypress instead of killing the shell (`/bin/sigign` shows
+  the kernel drops a SIGINT raised while ignored); a VISH whose stdin is not a terminal
+  (`echo 'yes > /dev/null' | vish`) keeps its inherited group and makes none, so Ctrl-C
+  reaches it and its children (before: the job ran on, acceptance timed out).
 - Each pipeline is one process group made the foreground for its lifetime; the shell takes
   the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
   shell keeps running.

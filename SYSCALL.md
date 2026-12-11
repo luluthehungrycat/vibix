@@ -1200,7 +1200,10 @@ int setpgid(int pid, int pgid);
 parent's group (`fork` copies it); PID 1 is group 1. The target must be the
 caller or one of its children and not PID 1. A group other than the target's
 own ID must already exist with a member that is the caller or one of its
-children, so a shell can collect the stages of one pipeline. A member that has
+children, so a shell can collect the stages of one pipeline. A process that
+moves itself (`pid` 0 or its own PID) may also join a group with a member that
+is its sibling (same parent, other than PID 1), so a later pipeline stage can
+join its first stage's group before the shell gets to it. A member that has
 exited but is not reaped yet counts: a first stage that finishes before the
 next one is forked still holds its group. Both the shell
 and the child may make the same call; the second one changes nothing.

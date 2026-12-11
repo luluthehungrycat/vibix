@@ -12,8 +12,10 @@
 ;   3. read the pipe to EOF   — blocks until A has exited: A is now a zombie
 ;   4. fork B; B spins in user mode for a moment and exits
 ;   5. setpgid(B, A), then getpgid(B)
-;   6. reap both; print "pgjoin: leader <r> join <r> group <same|other>"
-;      where <r> is "ok" or "err", and exit 0
+;   6. fork C; C moves itself: setpgid(0, A) and getpgid(0) == A, exit 0
+;      (1 if either fails). A and B are its siblings, not its children.
+;   7. reap all; print "pgjoin: leader <r> join <r> group <same|other>
+;      self <r>" where <r> is "ok" or "err", and exit 0
 ;
 ; Every register but rcx/r11 is clobbered by a syscall (SYSCALL.md,
 ; "Preserved registers"), so live values sit on the stack.
@@ -40,6 +42,7 @@ LEAD   equ 24       ; [rsp + LEAD]   setpgid(A, A) result
 JOIN   equ 32       ; [rsp + JOIN]   setpgid(B, A) result
 GROUP  equ 40       ; [rsp + GROUP]  getpgid(B)
 BUF    equ 48       ; [rsp + BUF]    read buffer / waitpid status
+SELF   equ 56       ; [rsp + SELF]   exit status of C
 FRAME  equ 64
 
 _start:
@@ -97,6 +100,23 @@ _start:
     syscall
     mov [rsp + GROUP], rax
 
+    mov rax, SYS_FORK
+    syscall
+    test rax, rax
+    js fail
+    jz child_self               ; C
+    mov [rsp + SELF], rax
+.wait_c:                        ; 0 = blocked until C exited: ask again
+    mov rax, SYS_WAITPID
+    mov rdi, [rsp + SELF]
+    lea rsi, [rsp + BUF]
+    xor edx, edx
+    syscall
+    cmp rax, [rsp + SELF]
+    jne .wait_c
+    movzx eax, byte [rsp + BUF]
+    mov [rsp + SELF], rax
+
 .reap:                          ; until no child is left (-1)
     mov rax, SYS_WAITPID
     mov rdi, -1
@@ -129,6 +149,14 @@ _start:
     mov rdx, msg_other_len
 .same:
     call write_out
+    lea rsi, [rel msg_self]
+    mov rdx, msg_self_len
+    call write_out
+    cmp qword [rsp + SELF], 0
+    call ok_or_err
+    lea rsi, [rel msg_nl]
+    mov rdx, 1
+    call write_out
     mov rax, SYS_EXIT
     xor edi, edi
     syscall
@@ -160,6 +188,27 @@ write_out:
 child_exit_now:
     mov rax, SYS_EXIT
     xor edi, edi
+    syscall
+
+child_self:
+    ; The forked stack holds A at [rsp + A].
+    mov rax, SYS_SETPGID
+    xor edi, edi
+    mov rsi, [rsp + A]
+    syscall
+    test rax, rax
+    jnz .bad
+    mov rax, SYS_GETPGID
+    xor edi, edi
+    syscall
+    cmp rax, [rsp + A]
+    jne .bad
+    mov rax, SYS_EXIT
+    xor edi, edi
+    syscall
+.bad:
+    mov rax, SYS_EXIT
+    mov rdi, 1
     syscall
 
 child_sleep:
@@ -196,9 +245,12 @@ msg_ok:    db "ok"
 msg_ok_len equ $ - msg_ok
 msg_err:   db "err"
 msg_err_len equ $ - msg_err
-msg_same:  db "same", 10
+msg_same:  db "same"
 msg_same_len equ $ - msg_same
-msg_other: db "other", 10
+msg_other: db "other"
 msg_other_len equ $ - msg_other
+msg_self:  db " self "
+msg_self_len equ $ - msg_self
+msg_nl:    db 10
 msg_fail:  db "pgjoin: pipe or fork failed", 10
 msg_fail_len equ $ - msg_fail
