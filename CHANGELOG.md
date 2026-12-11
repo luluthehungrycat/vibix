@@ -41,6 +41,9 @@
   `cp keep /dev/null` refused, `cp a/keep d/keep d` keeps `d/keep`, `cp a/keep keep d`
   refuses the just-created name, `tail -n 131073` over a 131072-line window exits 1, and a
   `^a*…a*b$` pattern (30 stars) over 64 `a`s answers at once.
+- Review round 2 (GPT-6.2 Sol) on gvibu#13: `cp nope/keep keep d` and `cp nope/fresh a/fresh d`
+  copy the second source after the first fails (gvibu 088f1ce); with gvibu 4cbb008 the first
+  case printed `will not overwrite just-created 'd/keep'` and left `d/keep` unchanged.
 - Review findings fixed in GVIBU 49579e1, each with a guest case that fails on 593260d:
   `yes | head -n 131073 | tail -n 131072 | wc -l` (window cut right after a newline;
   before: `tail: stdin: last lines exceed 256 KiB`, `0`) and `cp /dev/zero z` (before: copied

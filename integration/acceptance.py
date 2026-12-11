@@ -644,6 +644,14 @@ def scenario(guest: Guest, log):
     check_external(guest, "cat d/keep", ["changed"], 0, seen)
     check_external(guest, "cp a/keep keep d", ["cp: will not overwrite just-created 'd/keep'"], 1, seen)
     check_external(guest, "cat d/keep", ["other"], 0, seen)
+    # Review round 2: a source that fails before its destination is opened
+    # does not block a later source with the same name (existing or new).
+    check_external(guest, "cp nope/keep keep d", ["cp: cannot stat 'nope/keep': No such file or directory"], 1, seen)
+    check_external(guest, "cat d/keep", ["changed"], 0, seen)
+    check_external(guest, "echo fresh > a/fresh", [], 0, seen)
+    check_external(guest, "cp nope/fresh a/fresh d", ["cp: cannot stat 'nope/fresh': No such file or directory"], 1, seen)
+    check_external(guest, "cat d/fresh", ["fresh"], 0, seen)
+    check_external(guest, "rm a/fresh d/fresh", [], 0, seen)
     check_external(guest, "rm a/keep", [], 0, seen)
     check_external(guest, "rmdir a", [], 0, seen)
     # 60000 bytes: many 4 KiB chunks.
