@@ -103,7 +103,14 @@
   (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
   stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
   behind a dead foreground group).
-- Each pipeline is one process group made the foreground for its lifetime; the shell takes
+- Review round 3 (vish a8417d7): without the readiness pipe a job is no longer started
+  (status 126) instead of falling back to an order that could hand the terminal to a child
+  still ignoring SIGINT. Limit, documented: a terminal VISH that *leads* a pipeline
+  (`vish > /dev/ttyS0 | yes > /dev/null`) cannot tell that from being started alone, so it
+  gives its own jobs their own groups; Ctrl-C at its prompt reaches only those, and the later
+  stages run until it exits, after which Ctrl-C ends them (acceptance checks this).
+- Each pipeline is one process group made the foreground for its lifetime (except the limit
+  above for a nested shell leading a pipeline); the shell takes
   the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
   shell keeps running.
 - `$NAME`, `${NAME}` and `$?` are expanded outside single quotes, without word splitting;

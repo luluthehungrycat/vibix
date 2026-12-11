@@ -3,17 +3,17 @@
 Progress record for luluthehungrycat/vibix#14, updated after every cycle.
 The last section is the next action. Nothing here is merged unless marked.
 
-## Refs (2026-12-11, review loop round 3)
+## Refs (2026-12-11, review loop round 4)
 
 Reviews: GPT-6.2 Sol (medium) per PR; only in-PR-scope blockers block merging (user rule).
 vibix #26 is **merged** (38323a6, round 1 greenlight). Round 1 and 2 blockers on #27, #28, vish#7
-and gvibu#13 are fixed (round 3 found one more in gvibu#13, fixed); next review round pending.
+and gvibu#13 are fixed (round 3 found one more in gvibu#13, fixed); gvibu#13 greenlit at 204d233 (round 4); round 3 on #27 found two vish launcher issues (fixed in a8417d7: no job without the readiness pipe; a nested shell leading a pipeline is a documented limit, checked by acceptance).
 
 | repo  | main     | head under review | PR |
 |-------|----------|-------------------|----|
-| vibix | 38323a6  | `claude/pgrp-sigint` ff360cf; `claude/proc-list` (this file) | #27 → main, #28 → #27 |
+| vibix | 38323a6  | `claude/pgrp-sigint` 5e02e1b; `claude/proc-list` (this file) | #27 → main, #28 → #27 |
 | vibit | bb4382b  | main (pinned)     | — |
-| vish  | eab82f2  | `claude/job-pgrp` 1f28c74 (pinned) | #7 |
+| vish  | eab82f2  | `claude/job-pgrp` a8417d7 (pinned) | #7 |
 | gvibu | a01b6f5  | `claude/gate4-commands` 204d233 (pinned) | #13 |
 
 Merge order: #27 → #28; vish#7 and gvibu#13 with #28.
@@ -23,6 +23,8 @@ Deferred (out of scope or agreed nits, for between gates or after gate 5):
   share this race; a fix would have the shell check, after forking all stages, whether the
   job's leader already died of SIGINT and signal the group again).
 - `cp` leaves a partly written destination when a write fails (full disk), as GNU cp does.
+- A terminal VISH leading a pipeline (`vish > /dev/ttyS0 | yes`) gives its own jobs their own groups; the rest of the pipeline ends with Ctrl-C only after it exits (needs process-group membership, e.g. getprocs, to tell apart from a shell started alone).
+- gvibu CHANGELOG could state `cp nope/f b/f d` copies `b/f` explicitly (round-4 nit).
 - TIOCSPGRP has no ownership check (any process can take the terminal's foreground).
 - Known since earlier gates: nanosleep hang, `$UNSET | cat`, 80-byte heap high-water per boot.
 
