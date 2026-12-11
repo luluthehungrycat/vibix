@@ -5,17 +5,21 @@
 ; image only. A shell puts every stage of a pipeline into the first stage's
 ; group. If the first stage has already exited (a zombie the shell has not
 ; reaped yet), later stages must still be able to join, or they stay in the
-; shell's group and Ctrl-C cannot reach them.
+; shell's group and Ctrl-C cannot reach them. Every step is ordered by pipes,
+; not timing:
 ;
-;   1. pipe; fork A; A exits at once (its exit closes the pipe's write end)
-;   2. setpgid(A, A)          — done before A can run, so A is alive
-;   3. read the pipe to EOF   — blocks until A has exited: A is now a zombie
-;   4. fork B; B spins in user mode for a moment and exits
-;   5. setpgid(B, A), then getpgid(B)
+;   1. pipes R (release A) and X (A's exit); fork A. A closes its copy of
+;      R's write end, reads R to EOF, exits (closing X's write end).
+;   2. setpgid(A, A)              — A is alive: it waits for R
+;   3. close R's write end; read X to EOF — A has exited, not reaped: a zombie
+;   4. pipe H (hold B); fork B. B closes its copy of H's write end, reads H
+;      to EOF and exits.
+;   5. setpgid(B, A), then getpgid(B) — B is alive: it waits for H
 ;   6. fork C; C moves itself: setpgid(0, A) and getpgid(0) == A, exit 0
 ;      (1 if either fails). A and B are its siblings, not its children.
-;   7. reap all; print "pgjoin: leader <r> join <r> group <same|other>
-;      self <r>" where <r> is "ok" or "err", and exit 0
+;   7. wait for C; close H's write end (B exits); reap all; print
+;      "pgjoin: leader <r> join <r> group <same|other> self <r>" where <r>
+;      is "ok" or "err", and exit 0
 ;
 ; Every register but rcx/r11 is clobbered by a syscall (SYSCALL.md,
 ; "Preserved registers"), so live values sit on the stack.
@@ -35,21 +39,28 @@ SYS_SETPGID   equ 36
 SYS_GETPGID   equ 37
 EAGAIN        equ 11
 
-FDS    equ 0        ; [rsp + FDS]    two i32: read end, write end
-A      equ 8        ; [rsp + A]      leader PID
-B      equ 16       ; [rsp + B]      second child PID
-LEAD   equ 24       ; [rsp + LEAD]   setpgid(A, A) result
-JOIN   equ 32       ; [rsp + JOIN]   setpgid(B, A) result
-GROUP  equ 40       ; [rsp + GROUP]  getpgid(B)
-BUF    equ 48       ; [rsp + BUF]    read buffer / waitpid status
-SELF   equ 56       ; [rsp + SELF]   exit status of C
-FRAME  equ 64
+R      equ 0        ; [rsp + R]      pipe R: read end, write end (two i32)
+X      equ 8        ; [rsp + X]      pipe X
+H      equ 16       ; [rsp + H]      pipe H
+A      equ 24       ; [rsp + A]      leader PID
+B      equ 32       ; [rsp + B]      second child PID
+LEAD   equ 40       ; [rsp + LEAD]   setpgid(A, A) result
+JOIN   equ 48       ; [rsp + JOIN]   setpgid(B, A) result
+GROUP  equ 56       ; [rsp + GROUP]  getpgid(B)
+BUF    equ 64       ; [rsp + BUF]    waitpid status
+SELF   equ 72       ; [rsp + SELF]   C's PID, then its exit status
+FRAME  equ 80
 
 _start:
     sub rsp, FRAME
 
     mov rax, SYS_PIPE
-    lea rdi, [rsp + FDS]
+    lea rdi, [rsp + R]
+    syscall
+    test rax, rax
+    jnz fail
+    mov rax, SYS_PIPE
+    lea rdi, [rsp + X]
     syscall
     test rax, rax
     jnz fail
@@ -58,35 +69,31 @@ _start:
     syscall
     test rax, rax
     js fail
-    jz child_exit_now           ; A
+    jz child_a
     mov [rsp + A], rax
 
-    mov rax, SYS_CLOSE          ; our write end: EOF comes when A exits
-    movsxd rdi, dword [rsp + FDS + 4]
-    syscall
-
+    movsxd rdi, dword [rsp + X + 4]     ; only A keeps X's write end
+    call close_fd
     mov rax, SYS_SETPGID
     mov rdi, [rsp + A]
     mov rsi, [rsp + A]
     syscall
     mov [rsp + LEAD], rax
+    movsxd rdi, dword [rsp + R + 4]     ; release A
+    call close_fd
+    movsxd rdi, dword [rsp + X]         ; EOF: A has exited
+    call drain_eof
 
-.drain:
-    mov rax, SYS_READ
-    movsxd rdi, dword [rsp + FDS]
-    lea rsi, [rsp + BUF]
-    mov rdx, 1
+    mov rax, SYS_PIPE
+    lea rdi, [rsp + H]
     syscall
-    cmp rax, -EAGAIN
-    je .drain
     test rax, rax
-    jg .drain                   ; (A writes nothing; just in case)
-
+    jnz fail
     mov rax, SYS_FORK
     syscall
     test rax, rax
     js fail
-    jz child_sleep              ; B
+    jz child_b
     mov [rsp + B], rax
 
     mov rax, SYS_SETPGID
@@ -94,7 +101,6 @@ _start:
     mov rsi, [rsp + A]
     syscall
     mov [rsp + JOIN], rax
-
     mov rax, SYS_GETPGID
     mov rdi, [rsp + B]
     syscall
@@ -117,6 +123,9 @@ _start:
     movzx eax, byte [rsp + BUF]
     mov [rsp + SELF], rax
 
+    movsxd rdi, dword [rsp + H + 4]     ; release B
+    call close_fd
+
 .reap:                          ; until no child is left (-1)
     mov rax, SYS_WAITPID
     mov rdi, -1
@@ -126,7 +135,7 @@ _start:
     cmp rax, -1
     jne .reap
 
-    ; "pgjoin: leader ok|err join ok|err group same|other\n"
+    ; "pgjoin: leader ok|err join ok|err group same|other self ok|err\n"
     lea rsi, [rel msg_head]
     mov rdx, msg_head_len
     call write_out
@@ -161,6 +170,30 @@ _start:
     xor edi, edi
     syscall
 
+; close(rdi)
+close_fd:
+    mov rax, SYS_CLOSE
+    syscall
+    ret
+
+; Read fd rdi until end of file (retrying -EAGAIN); any other error fails.
+drain_eof:
+    push rdi
+    sub rsp, 8
+.next:
+    mov rax, SYS_READ
+    mov rdi, [rsp + 8]
+    mov rsi, rsp
+    mov rdx, 1
+    syscall
+    cmp rax, -EAGAIN
+    je .next
+    test rax, rax
+    jg .next
+    jl fail
+    add rsp, 16
+    ret
+
 ; Flags from a `cmp [result], 0` made by the caller: print "ok" or "err".
 ; (The cmp runs before this call, so the flags survive the call itself.)
 ok_or_err:
@@ -185,7 +218,20 @@ write_out:
     add rsp, 16
     ret
 
-child_exit_now:
+child_a:
+    movsxd rdi, dword [rsp + R + 4]
+    call close_fd
+    movsxd rdi, dword [rsp + R]
+    call drain_eof
+    mov rax, SYS_EXIT
+    xor edi, edi
+    syscall
+
+child_b:
+    movsxd rdi, dword [rsp + H + 4]
+    call close_fd
+    movsxd rdi, dword [rsp + H]
+    call drain_eof
     mov rax, SYS_EXIT
     xor edi, edi
     syscall
@@ -209,18 +255,6 @@ child_self:
 .bad:
     mov rax, SYS_EXIT
     mov rdi, 1
-    syscall
-
-child_sleep:
-    ; Spin in user mode (preemptible) long enough for the parent's setpgid.
-    ; Not nanosleep: it busy-waits for timer ticks inside a syscall, where
-    ; interrupts are masked, and never returns (ROADMAP, known bugs).
-    mov ecx, 50000000
-.spin:
-    dec ecx
-    jnz .spin
-    mov rax, SYS_EXIT
-    xor edi, edi
     syscall
 
 fail:

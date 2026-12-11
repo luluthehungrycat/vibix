@@ -378,6 +378,12 @@ pub fn current_pid() -> u64 {
     unsafe { CURRENT_PID }
 }
 
+/// DEBUG fixtures only: pretend `pid` is running (vfs/tty.rs self-test).
+#[cfg(feature = "debug")]
+pub fn debug_set_current_pid(pid: u64) {
+    set_current_pid(pid);
+}
+
 fn set_current_pid(pid: u64) {
     unsafe {
         CURRENT_PID = pid;

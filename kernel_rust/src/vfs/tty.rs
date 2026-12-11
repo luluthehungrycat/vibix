@@ -370,6 +370,14 @@ impl Tty {
         let pid = crate::process::current_pid();
         if pid != 0 {
             let proc = crate::process::process_mut(pid);
+            // A signal is pending: a Ctrl-C handled by the process_input()
+            // above signalled the caller's own group while it was running.
+            // Blocking now would sleep through it until another key arrives;
+            // return -EAGAIN so it is delivered on the way back to user mode
+            // (an ignored one is dropped there and the caller reads again).
+            if proc.sig_pending != 0 {
+                return -(EAGAIN as isize);
+            }
             proc.state = crate::process::ProcessState::Blocked;
             self.waiting_pid = pid;
             if cfg!(feature = "debug") {
@@ -562,7 +570,7 @@ static mut FG_PGRP: u64 = 0;
 #[cfg(feature = "debug")]
 static mut TEST_TTY: Tty = Tty::new();
 
-/// Exercise `handle_ctrlc` against the four ownership cases and print one
+/// Exercise `handle_ctrlc` against the five ownership cases and print one
 /// `TTY TEST:` line per case. `live_pid` must name an existing process; its
 /// state and pending signals are restored afterwards. Runs with interrupts
 /// disabled before the scheduler starts.
@@ -648,6 +656,28 @@ pub fn self_test_ctrlc(serial: &mut crate::serial::SerialPort, live_pid: u64) ->
         "blocked-owner",
         pending(live_pid) & sigint != 0 && woke && tty.head == tty.tail && tty.waiting_pid == 0,
     );
+
+    // 5. The foreground reader itself ran the Ctrl-C (process_input()
+    //    inside its own read() signals its group while it is still
+    //    running; PID 1, the only process here, is never group-signalled,
+    //    so the SIGINT is set directly). With nothing to read, read() must
+    //    return -EAGAIN instead of blocking through the signal.
+    let saved_current = crate::process::current_pid();
+    if let Some(proc) = process_mut_if(live_pid) {
+        proc.state = ProcessState::Running;
+        proc.sig_pending = saved_pending | sigint;
+    }
+    prime(tty, 0);
+    tty.line_len = 0;
+    crate::process::debug_set_current_pid(live_pid);
+    let mut byte = [0u8; 1];
+    let result = tty.read(&mut byte);
+    let still_running = process_mut_if(live_pid).map(|p| p.state == ProcessState::Running).unwrap_or(false);
+    report(
+        "running-reader",
+        result == -(EAGAIN as isize) && still_running && tty.waiting_pid == 0,
+    );
+    crate::process::debug_set_current_pid(saved_current);
 
     if let Some(proc) = process_mut_if(live_pid) {
         proc.state = saved_state;

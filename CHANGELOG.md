@@ -20,6 +20,13 @@
   it sat in the shell's group. `setpgid` now lets a process that moves itself join a group
   with a sibling (same parent, not PID 1's children). `/bin/pgjoin` checks it (`self ok`;
   `self err` without the rule).
+- Review (round 1): a foreground reader that handled the Ctrl-C itself (input polled inside
+  its own `read()`) got SIGINT while running, then blocked and slept through it until another
+  key. `read()` now returns -EAGAIN when the caller has a signal pending, so it is delivered.
+  New `test_tty_sigint` case `running-reader` (fails without the check).
+- `/bin/pgjoin` no longer depends on timing: pipes hold the leader alive until its group
+  exists, prove it has exited (EOF) before the join, and hold the second child alive through
+  `getpgid`. The zombie-excluding control still fails (`join err group other self err`).
 
 ### VISH (branch `claude/job-pgrp`)
 - Review fixes: the shell ignores SIGINT from `fork` until the job owns the terminal, so a
