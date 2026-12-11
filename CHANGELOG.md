@@ -34,6 +34,13 @@
   first stage's group (the second may still carry the shell's name if it has not exec'd yet;
   this was observed under KVM).
 - `ls /bin` lists the six new names.
+- Review round 1 (GPT-6.2 Sol) on #28: the `ps` checks no longer depend on timing (the shell
+  may be R or S; the group check uses `yes | ps`, where `ps` is the last stage, so `yes`
+  already exists in the group and cannot exit before `ps` does). `exec` names
+  `/bin/ps/` `ps` (trailing slashes ignored). New guest cases for the gvibu#13 round-1 fixes:
+  `cp keep /dev/null` refused, `cp a/keep d/keep d` keeps `d/keep`, `cp a/keep keep d`
+  refuses the just-created name, `tail -n 131073` over a 131072-line window exits 1, and a
+  `^a*…a*b$` pattern (30 stars) over 64 `a`s answers at once.
 - Review findings fixed in GVIBU 49579e1, each with a guest case that fails on 593260d:
   `yes | head -n 131073 | tail -n 131072 | wc -l` (window cut right after a newline;
   before: `tail: stdin: last lines exceed 256 KiB`, `0`) and `cp /dev/zero z` (before: copied

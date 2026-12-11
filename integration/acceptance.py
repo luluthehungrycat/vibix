@@ -633,6 +633,19 @@ def scenario(guest: Guest, log):
     check_external(guest, "cp keep motd e", ["cp: target 'e' is not a directory"], 1, seen)
     check_external(guest, "cp keep", ["cp: missing destination file operand after 'keep'"], 1, seen)
     check_external(guest, "cp /dev/zero z", ["cp: '/dev/zero' is not a regular file"], 1, seen)
+    # Review round 1: no device destinations; into a directory, never write a
+    # source that is still to be copied, nor a name created by this command.
+    check_external(guest, "cp keep /dev/null", ["cp: cannot overwrite non-regular file '/dev/null'"], 1, seen)
+    check_external(guest, "mkdir a", [], 0, seen)
+    check_external(guest, "echo other > a/keep", [], 0, seen)
+    check_external(guest, "cp a/keep d/keep d",
+                   ["cp: will not overwrite 'd/keep': it is also a later source operand",
+                    "cp: 'd/keep' and 'd/keep' are the same file"], 1, seen)
+    check_external(guest, "cat d/keep", ["changed"], 0, seen)
+    check_external(guest, "cp a/keep keep d", ["cp: will not overwrite just-created 'd/keep'"], 1, seen)
+    check_external(guest, "cat d/keep", ["other"], 0, seen)
+    check_external(guest, "rm a/keep", [], 0, seen)
+    check_external(guest, "rmdir a", [], 0, seen)
     # 60000 bytes: many 4 KiB chunks.
     check_pipeline(guest, "yes | head -n 30000 > big", [], [141, 0], seen)
     check_external(guest, "cp big d/big", [], 0, seen)
@@ -658,6 +671,13 @@ def scenario(guest: Guest, log):
     # 262146 bytes: the 256 KiB window drops exactly the first line, so it holds the last
     # 131072 lines whole (review finding: this used to be reported as too long).
     check_pipeline(guest, "yes | head -n 131073 | tail -n 131072 | wc -l", [" 131072"], [141, 0, 0, 0], seen)
+    # One line more than the window holds whole: an error, not a short answer.
+    check_pipeline(guest, "yes | head -n 131073 | tail -n 131073 | wc -l",
+                   ["tail: stdin: last lines exceed 256 KiB", "      0"], [141, 0, 1, 0], seen)
+    # A pattern that makes a backtracking matcher explore ~2^30 paths.
+    stars = "a*" * 30
+    check_pipeline(guest, f"echo {'a' * 64} | grep '^{stars}b$'", [], [0, 1], seen)
+    check_pipeline(guest, f"echo {'a' * 64}b | grep -c '^{stars}b$'", ["1"], [0, 0], seen)
     check_external(guest, "tail -n x keep", ["tail: invalid number of lines"], 1, seen)
     check_external(guest, "rm big d/big d/keep d/motd motd", [], 0, seen)
     check_external(guest, "rmdir d", [], 0, seen)
@@ -667,10 +687,10 @@ def scenario(guest: Guest, log):
     check_external(guest, "echo kept across shells > /tmp/keep", [], 0, seen)
 
     step("ps: the process table as the kernel reports it")
-    def ps_rows(command, stages):
+    def ps_rows(command, codes):
         out, exits = guest.run(command)
-        expect(len(exits) == stages and all(code == 0 for _, code in exits),
-               f"{command!r}: expected {stages} clean exits, got {exits!r}")
+        expect(sorted(code for _, code in exits) == sorted(codes),
+               f"{command!r}: expected exit codes {codes}, got {exits!r}")
         for pid, _ in exits:
             expect(pid not in seen, f"{command!r}: PID {pid} was reported twice")
             seen.add(pid)
@@ -682,7 +702,7 @@ def scenario(guest: Guest, log):
             rows.append((int(fields[0]), int(fields[1]), int(fields[2]), fields[3], fields[4]))
         expect([r[0] for r in rows] == sorted(r[0] for r in rows), f"{command!r}: rows not sorted by PID: {out!r}")
         return rows, [pid for pid, _ in exits]
-    rows, (ps_pid,) = ps_rows("ps", 1)
+    rows, (ps_pid,) = ps_rows("ps", [0])
     by_name = {}
     for row in rows:
         by_name.setdefault(row[4], []).append(row)
@@ -690,19 +710,29 @@ def scenario(guest: Guest, log):
            f"ps must list exactly init, idle, vish and itself: {rows!r}")
     init, idle, vish, ps = (by_name[n][0] for n in ("init", "idle", "vish", "ps"))
     expect(init[:3] == (1, 0, 1) and idle[0] == 2, f"init and idle rows: {init!r} {idle!r}")
-    expect(vish[1] == 1 and vish[3] == "S", f"the shell is VIBIT's child, blocked in waitpid: {vish!r}")
+    # The shell may not have reached waitpid yet when ps takes its snapshot.
+    expect(vish[1] == 1 and vish[3] in ("R", "S"), f"the shell is VIBIT's child: {vish!r}")
     expect(ps == (ps_pid, vish[0], ps_pid, "R", "ps"),
            f"ps runs as the shell's child in its own group: {ps!r} (pid {ps_pid}, shell {vish[0]})")
-    rows, pids = ps_rows("ps | cat", 2)
+    # `yes | ps`, not `ps | cat`: when ps (the last stage) runs, the shell
+    # has already forked `yes` and put it in the job's group, and ps joined
+    # that group itself before exec. `yes` cannot exit before ps does (it
+    # blocks on the full pipe, then dies of SIGPIPE), so the snapshot always
+    # holds both stages. Review round 1: `ps | cat` could be snapshotted
+    # before `cat` existed or before it was grouped.
+    rows, pids = ps_rows("yes | ps", [141, 0])
     first, second = sorted(pids)
     stages = {r[0]: r for r in rows if r[0] in (first, second)}
     expect(len(stages) == 2 and len(rows) == 5, f"both stages are listed under their exit PIDs: {rows!r} {pids}")
-    # The second stage may not have reached exec yet: a forked child keeps
-    # its parent's name until it execs.
-    expect(stages[first][4] == "ps" and stages[second][4] in ("cat", "vish"),
+    # `yes` may not have reached exec yet: a forked child keeps its parent's
+    # name until it execs.
+    expect(stages[second][4] == "ps" and stages[second][3] == "R" and stages[first][4] in ("yes", "vish"),
            f"stage names: {rows!r}")
     expect(all(r[1] == vish[0] and r[2] == first for r in stages.values()),
            f"both stages are the shell's children in the first stage's group: {rows!r}")
+    # exec names the process after the file, trailing slashes or not.
+    rows, (slash_pid,) = ps_rows("/bin/ps/", [0])
+    expect([r[4] for r in rows if r[0] == slash_pid] == ["ps"], f"/bin/ps/ is listed as ps: {rows!r}")
     check_external(guest, "ps x", ["ps: no options or operands are supported: x"], 1, seen)
 
     step("full-screen editor: raw keys, save, quit with unsaved changes, errors")

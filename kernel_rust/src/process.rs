@@ -493,9 +493,12 @@ pub fn sys_getpgid(pid: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
     }
 }
 
-/// The name `ps` shows for an image loaded from `path`: its last component,
-/// cut to 31 bytes and NUL-padded.
+/// The name `ps` shows for an image loaded from `path`: its last component
+/// (trailing slashes ignored), cut to 31 bytes and NUL-padded.
 fn program_name(path: &[u8]) -> [u8; 32] {
+    // `/bin/cat/` resolves to the same file as `/bin/cat`.
+    let end = path.iter().rposition(|&b| b != b'/').map_or(0, |last| last + 1);
+    let path = &path[..end];
     let base = match path.iter().rposition(|&b| b == b'/') {
         Some(slash) => &path[slash + 1..],
         None => path,
