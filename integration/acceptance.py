@@ -550,8 +550,8 @@ def scenario(guest: Guest, log):
 
     step("directories: ls, mkdir, rmdir")
     check_external(guest, "ls /bin", ["cat", "cp", "echo", "edit", "env", "false", "fault", "fds", "grep", "head", "holdopen",
-                                      "ls", "mkdir", "mv", "pgjoin", "printenv", "ps", "pwd", "rm", "rmdir", "tail",
-                                      "true", "vish", "wc", "yes"], 0, seen)
+                                      "ls", "mkdir", "mv", "pgjoin", "printenv", "ps", "pwd", "rm", "rmdir", "sigign",
+                                      "tail", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
     check_external(guest, "ls /etc/motd", ["/etc/motd"], 0, seen)
@@ -915,11 +915,20 @@ def scenario(guest: Guest, log):
     # in the job's group; later stages must still join it. The probe makes
     # that order deterministic: it forks a leader, waits on
     # a pipe until the leader has exited (unreaped), then forks again and
-    # joins the leader's group (it forks 2 children of its own).
+    # joins the leader's group (it forks 3 children of its own; the third
+    # moves itself into its siblings' group, as a stage does before the
+    # shell gets to it).
     out, exits = guest.run("pgjoin")
-    expect(out == ["pgjoin: leader ok join ok group same"],
+    expect(out == ["pgjoin: leader ok join ok group same self ok"],
            f"a stage must join a group whose leader exited but is not reaped yet: {out!r}")
-    expect(sorted(code for _, code in exits) == [0, 0, 0], f"pgjoin: exit records {exits!r}")
+    expect(sorted(code for _, code in exits) == [0, 0, 0, 0], f"pgjoin: exit records {exits!r}")
+    # VISH ignores SIGINT from fork until the job owns the terminal; a SIGINT
+    # raised meanwhile must be dropped, not kept for after the default is back.
+    check_external(guest, "sigign", ["sigign: survived"], 0, seen)
+    # A shell reading a pipe has no terminal of its own: it and its children
+    # stay in the outer job's group, so Ctrl-C reaches the inner `yes` and the
+    # inner shell (before: they left the group and the job ran on).
+    interrupt_job(guest, "echo 'yes > /dev/null' | vish", 2, seen, finished=1)
     check_external(guest, "echo before jobs", ["before jobs"], 0, seen)
     base_heap = guest.heap[-1]
     interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen)   # no stage reads the tty

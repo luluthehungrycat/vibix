@@ -378,6 +378,12 @@ pub fn current_pid() -> u64 {
     unsafe { CURRENT_PID }
 }
 
+/// DEBUG fixtures only: pretend `pid` is running (vfs/tty.rs self-test).
+#[cfg(feature = "debug")]
+pub fn debug_set_current_pid(pid: u64) {
+    set_current_pid(pid);
+}
+
 fn set_current_pid(pid: u64) {
     unsafe {
         CURRENT_PID = pid;
@@ -430,7 +436,9 @@ pub fn process_mut_if(pid: u64) -> Option<&'static mut Process> {
 /// setpgid(pid, pgid) (syscall 36): put `pid` (0 = the caller), which must
 /// be the caller or one of its children, into group `pgid` (0 = its own
 /// PID). The group must be the target's own PID (a new group) or an existing
-/// group with a member that is the caller or one of its children. A member
+/// group with a member that is the caller or one of its children, or, when
+/// a process moves itself, one of its siblings (a pipeline stage joining the
+/// group its first stage started, before the shell gets to do it). A member
 /// that has exited but is not reaped yet still counts: a pipeline's first
 /// stage may finish before the shell forks the next one, and the later
 /// stages must still join its group.
@@ -447,13 +455,20 @@ pub fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64) -> u64 {
         return (-3i64) as u64;
     }
     if pgid != target {
+        // Siblings count only when the caller moves itself and has a real
+        // parent (not PID 1's own parent, the idle task).
+        let sibling_parent = match process_mut_if(caller) {
+            Some(p) if target == caller && p.parent_pid > 2 => p.parent_pid,
+            _ => 0,
+        };
         let mut joinable = false;
         unsafe {
             for slot in PROCESS_TABLE.slots.iter() {
                 if let Some(p) = slot {
-                    if p.pgid == pgid
-                        && (p.pid == caller || p.parent_pid == caller) && p.pid > 2
-                    {
+                    let related = p.pid == caller
+                        || p.parent_pid == caller
+                        || (sibling_parent != 0 && p.parent_pid == sibling_parent);
+                    if p.pgid == pgid && related && p.pid > 2 {
                         joinable = true;
                     }
                 }

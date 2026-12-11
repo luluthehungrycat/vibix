@@ -45,6 +45,12 @@
       "output": "integration/out/fds.bin",
       "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe for descriptor ownership)"
     },
+    "sigign": {
+      "repo": "vibix",
+      "build": ["nasm", "-f", "bin", "-o", "integration/out/sigign.bin", "integration/sigign.asm"],
+      "output": "integration/out/sigign.bin",
+      "format": "flat x86-64 binary, loaded at 0x2000000 (acceptance probe: an ignored SIGINT is dropped)"
+    },
     "pgjoin": {
       "repo": "vibix",
       "build": ["nasm", "-f", "bin", "-o", "integration/out/pgjoin.bin", "integration/pgjoin.asm"],
@@ -78,7 +84,8 @@
     {"path": "bin/fault", "artifact": "fault"},
     {"path": "bin/holdopen", "artifact": "holdopen"},
     {"path": "bin/fds", "artifact": "fds"},
-    {"path": "bin/pgjoin", "artifact": "pgjoin"}
+    {"path": "bin/pgjoin", "artifact": "pgjoin"},
+    {"path": "bin/sigign", "artifact": "sigign"}
   ],
   "files": [
     {"path": "etc/motd", "source": "integration/rootfs/etc/motd"}

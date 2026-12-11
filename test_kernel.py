@@ -1475,6 +1475,7 @@ def test_tty_sigint():
             "TTY TEST: missing-owner Ctrl-C PASS": "stale/missing waiting PID",
             "TTY TEST: nonblocked-owner Ctrl-C PASS": "live non-blocked waiting PID",
             "TTY TEST: blocked-owner Ctrl-C PASS": "blocked foreground reader",
+            "TTY TEST: running-reader Ctrl-C PASS": "reader with SIGINT pending does not block",
             "TTY TEST: all Ctrl-C cases PASS": "all deterministic TTY cases",
         }
         ok = True
