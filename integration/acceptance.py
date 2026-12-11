@@ -831,6 +831,10 @@ def scenario(guest: Guest, log):
     # it, `yes` ran on behind a dead foreground group and the outer shell
     # never prompted again). Ctrl-C at the nested prompt ends both stages.
     interrupt_job(guest, "yes > /dev/null | vish < /dev/ttyS0", 2, seen)
+    # A terminal shell that leads the pipeline makes groups for its own jobs
+    # (documented limit). Once it exits, its group, still holding `yes`, is
+    # the foreground again, so Ctrl-C ends the rest of the pipeline.
+    interrupt_job(guest, "vish > /dev/ttyS0 | yes > /dev/null", 1, seen, ignored=b"exit\r", finished=1)
     check_external(guest, "echo before jobs", ["before jobs"], 0, seen)
     base_heap = guest.heap[-1]
     interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen)   # no stage reads the tty
