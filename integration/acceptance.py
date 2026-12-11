@@ -549,8 +549,9 @@ def scenario(guest: Guest, log):
     seen.update(pid for pid, _ in exits)
 
     step("directories: ls, mkdir, rmdir")
-    check_external(guest, "ls /bin", ["cat", "echo", "edit", "false", "fault", "fds", "head", "holdopen", "ls", "mkdir", "mv", "pgjoin",
-                                      "printenv", "rm", "rmdir", "sigign", "true", "vish", "wc", "yes"], 0, seen)
+    check_external(guest, "ls /bin", ["cat", "cp", "echo", "edit", "env", "false", "fault", "fds", "grep", "head", "holdopen",
+                                      "ls", "mkdir", "mv", "pgjoin", "printenv", "ps", "pwd", "rm", "rmdir", "sigign",
+                                      "tail", "true", "vish", "wc", "yes"], 0, seen)
     check_external(guest, "ls -F /", ["bin/", "data/", "dev/", "etc/", "sbin/", "tmp/"], 0, seen)
     check_external(guest, "ls /dev", ["null", "ttyS0", "zero"], 0, seen)
     check_external(guest, "ls /etc/motd", ["/etc/motd"], 0, seen)
@@ -601,6 +602,146 @@ def scenario(guest: Guest, log):
     check_external(guest, "rmdir /tmp", ["rmdir: /tmp: Device or resource busy"], 1, seen)
     check_external(guest, "rmdir /tmp/keep", ["rmdir: /tmp/keep: Not a directory"], 1, seen)
     check_external(guest, "ls /nope", ["ls: /nope: No such file or directory"], 2, seen)
+
+    step("native commands: pwd, env, cp, grep, tail")
+    check_external(guest, "pwd", ["/"], 0, seen)
+    out, exits = guest.run("cd /tmp")
+    expect(out == [] and exits == [], f"cd /tmp: {out!r} {exits!r}")
+    check_external(guest, "pwd -P", ["/tmp"], 0, seen)
+    check_external(guest, "pwd extra", ["pwd: too many arguments"], 1, seen)
+    check_pipeline(guest, "env | grep ^PATH=", ["PATH=/bin"], [0, 0], seen)
+    check_pipeline(guest, "env PATH=/x NEW=1 | grep ^PATH=/x$", ["PATH=/x"], [0, 0], seen)
+    check_pipeline(guest, "env PATH=/x NEW=1 | tail -n 1", ["NEW=1"], [0, 0], seen)
+    check_external(guest, "env -i A=1 B=2 A=3", ["A=3", "B=2"], 0, seen)
+    check_external(guest, "env -i", [], 0, seen)
+    check_external(guest, "env ls", ["env: 'ls': running a command is not supported"], 125, seen)
+    # cp: files, into a directory, relative names, errors; the source is kept.
+    check_external(guest, "cp /etc/motd motd", [], 0, seen)
+    check_external(guest, "cat /tmp/motd", ["Welcome to VIBIX.", "This file is read-only initramfs data."], 0, seen)
+    check_external(guest, "mkdir d", [], 0, seen)
+    check_external(guest, "cp motd keep d/", [], 0, seen)
+    check_external(guest, "ls /tmp/d", ["keep", "motd"], 0, seen)
+    check_external(guest, "cat d/keep keep", ["kept across shells", "kept across shells"], 0, seen)
+    check_external(guest, "echo changed > d/keep", [], 0, seen)
+    check_external(guest, "cp d/keep keep", [], 0, seen)
+    check_external(guest, "cat keep", ["changed"], 0, seen)
+    check_external(guest, "cp keep /tmp/keep", ["cp: 'keep' and '/tmp/keep' are the same file"], 1, seen)
+    check_external(guest, "cat keep", ["changed"], 0, seen)
+    check_external(guest, "cp d e", ["cp: -r not specified; omitting directory 'd'"], 1, seen)
+    check_external(guest, "cp nope e", ["cp: cannot stat 'nope': No such file or directory"], 1, seen)
+    check_external(guest, "cp keep /etc/keep", ["cp: cannot create '/etc/keep': Read-only file system"], 1, seen)
+    check_external(guest, "cp keep motd e", ["cp: target 'e' is not a directory"], 1, seen)
+    check_external(guest, "cp keep", ["cp: missing destination file operand after 'keep'"], 1, seen)
+    check_external(guest, "cp /dev/zero z", ["cp: '/dev/zero' is not a regular file"], 1, seen)
+    # Review round 1: no device destinations; into a directory, never write a
+    # source that is still to be copied, nor a name created by this command.
+    check_external(guest, "cp keep /dev/null", ["cp: cannot overwrite non-regular file '/dev/null'"], 1, seen)
+    check_external(guest, "mkdir a", [], 0, seen)
+    check_external(guest, "echo other > a/keep", [], 0, seen)
+    check_external(guest, "cp a/keep d/keep d",
+                   ["cp: will not overwrite 'd/keep': it is also a later source operand",
+                    "cp: 'd/keep' and 'd/keep' are the same file"], 1, seen)
+    check_external(guest, "cat d/keep", ["changed"], 0, seen)
+    check_external(guest, "cp a/keep keep d", ["cp: will not overwrite just-created 'd/keep'"], 1, seen)
+    check_external(guest, "cat d/keep", ["other"], 0, seen)
+    # Review round 2: a source that fails before its destination is opened
+    # does not block a later source with the same name (existing or new).
+    check_external(guest, "cp nope/keep keep d", ["cp: cannot stat 'nope/keep': No such file or directory"], 1, seen)
+    check_external(guest, "cat d/keep", ["changed"], 0, seen)
+    check_external(guest, "echo fresh > a/fresh", [], 0, seen)
+    check_external(guest, "cp nope/fresh a/fresh d", ["cp: cannot stat 'nope/fresh': No such file or directory"], 1, seen)
+    check_external(guest, "cat d/fresh", ["fresh"], 0, seen)
+    check_external(guest, "rm a/fresh d/fresh", [], 0, seen)
+    check_external(guest, "rm a/keep", [], 0, seen)
+    check_external(guest, "rmdir a", [], 0, seen)
+    # 60000 bytes: many 4 KiB chunks.
+    check_pipeline(guest, "yes | head -n 30000 > big", [], [141, 0], seen)
+    check_external(guest, "cp big d/big", [], 0, seen)
+    check_external(guest, "wc -c d/big", ["  60000 d/big"], 0, seen)
+    # grep: basic patterns, flags, several files, status 1 and 2.
+    check_external(guest, "grep VIBIX /etc/motd", ["Welcome to VIBIX."], 0, seen)
+    check_external(guest, "grep -n 'read-only' /etc/motd", ["2:This file is read-only initramfs data."], 0, seen)
+    check_external(guest, "grep -c -v VIBIX /etc/motd", ["1"], 0, seen)
+    check_external(guest, "grep -i 'WEL.*x' /etc/motd d/motd keep",
+                   ["/etc/motd:Welcome to VIBIX.", "d/motd:Welcome to VIBIX."], 0, seen)
+    check_external(guest, "grep '^ch.*d$' keep", ["changed"], 0, seen)
+    check_external(guest, "grep nothing /etc/motd", [], 1, seen)
+    check_external(guest, "grep x nope", ["grep: nope: No such file or directory"], 2, seen)
+    check_pipeline(guest, "yes | head -n 3 | grep -c y", ["3"], [141, 0, 0], seen)
+    # tail: files, pipes, several files, and more input than its 256 KiB window.
+    check_external(guest, "tail -n 1 /etc/motd", ["This file is read-only initramfs data."], 0, seen)
+    check_external(guest, "tail -n 0 /etc/motd", [], 0, seen)
+    check_external(guest, "tail -n 1 /etc/motd keep",
+                   ["==> /etc/motd <==", "This file is read-only initramfs data.", "==> keep <==", "changed"], 0, seen)
+    check_pipeline(guest, "cat big | tail -n 2", ["y", "y"], [0, 0], seen)
+    check_pipeline(guest, "yes | head -n 150000 | wc -c", [" 300000"], [141, 0, 0], seen)
+    check_pipeline(guest, "yes | head -n 150000 | tail -n 3", ["y", "y", "y"], [141, 0, 0], seen)
+    # 262146 bytes: the 256 KiB window drops exactly the first line, so it holds the last
+    # 131072 lines whole (review finding: this used to be reported as too long).
+    check_pipeline(guest, "yes | head -n 131073 | tail -n 131072 | wc -l", [" 131072"], [141, 0, 0, 0], seen)
+    # One line more than the window holds whole: an error, not a short answer.
+    check_pipeline(guest, "yes | head -n 131073 | tail -n 131073 | wc -l",
+                   ["tail: stdin: last lines exceed 256 KiB", "      0"], [141, 0, 1, 0], seen)
+    # A pattern that makes a backtracking matcher explore ~2^30 paths.
+    stars = "a*" * 30
+    check_pipeline(guest, f"echo {'a' * 64} | grep '^{stars}b$'", [], [0, 1], seen)
+    check_pipeline(guest, f"echo {'a' * 64}b | grep -c '^{stars}b$'", ["1"], [0, 0], seen)
+    check_external(guest, "tail -n x keep", ["tail: invalid number of lines"], 1, seen)
+    check_external(guest, "rm big d/big d/keep d/motd motd", [], 0, seen)
+    check_external(guest, "rmdir d", [], 0, seen)
+    out, exits = guest.run("cd /")
+    expect(out == [] and exits == [], f"cd /: {out!r} {exits!r}")
+    check_external(guest, "ls /tmp", ["keep"], 0, seen)
+    check_external(guest, "echo kept across shells > /tmp/keep", [], 0, seen)
+
+    step("ps: the process table as the kernel reports it")
+    def ps_rows(command, codes):
+        out, exits = guest.run(command)
+        expect(sorted(code for _, code in exits) == sorted(codes),
+               f"{command!r}: expected exit codes {codes}, got {exits!r}")
+        for pid, _ in exits:
+            expect(pid not in seen, f"{command!r}: PID {pid} was reported twice")
+            seen.add(pid)
+        expect(out and out[0] == "  PID  PPID  PGID S COMMAND", f"{command!r}: header missing: {out!r}")
+        rows = []
+        for line in out[1:]:
+            fields = line.split()
+            expect(len(fields) == 5, f"{command!r}: malformed row {line!r}")
+            rows.append((int(fields[0]), int(fields[1]), int(fields[2]), fields[3], fields[4]))
+        expect([r[0] for r in rows] == sorted(r[0] for r in rows), f"{command!r}: rows not sorted by PID: {out!r}")
+        return rows, [pid for pid, _ in exits]
+    rows, (ps_pid,) = ps_rows("ps", [0])
+    by_name = {}
+    for row in rows:
+        by_name.setdefault(row[4], []).append(row)
+    expect(sorted(by_name) == ["idle", "init", "ps", "vish"] and all(len(v) == 1 for v in by_name.values()),
+           f"ps must list exactly init, idle, vish and itself: {rows!r}")
+    init, idle, vish, ps = (by_name[n][0] for n in ("init", "idle", "vish", "ps"))
+    expect(init[:3] == (1, 0, 1) and idle[0] == 2, f"init and idle rows: {init!r} {idle!r}")
+    # The shell may not have reached waitpid yet when ps takes its snapshot.
+    expect(vish[1] == 1 and vish[3] in ("R", "S"), f"the shell is VIBIT's child: {vish!r}")
+    expect(ps == (ps_pid, vish[0], ps_pid, "R", "ps"),
+           f"ps runs as the shell's child in its own group: {ps!r} (pid {ps_pid}, shell {vish[0]})")
+    # `yes | ps`, not `ps | cat`: when ps (the last stage) runs, the shell
+    # has already forked `yes` and put it in the job's group, and ps joined
+    # that group itself before exec. `yes` cannot exit before ps does (it
+    # blocks on the full pipe, then dies of SIGPIPE), so the snapshot always
+    # holds both stages. Review round 1: `ps | cat` could be snapshotted
+    # before `cat` existed or before it was grouped.
+    rows, pids = ps_rows("yes | ps", [141, 0])
+    first, second = sorted(pids)
+    stages = {r[0]: r for r in rows if r[0] in (first, second)}
+    expect(len(stages) == 2 and len(rows) == 5, f"both stages are listed under their exit PIDs: {rows!r} {pids}")
+    # `yes` may not have reached exec yet: a forked child keeps its parent's
+    # name until it execs.
+    expect(stages[second][4] == "ps" and stages[second][3] == "R" and stages[first][4] in ("yes", "vish"),
+           f"stage names: {rows!r}")
+    expect(all(r[1] == vish[0] and r[2] == first for r in stages.values()),
+           f"both stages are the shell's children in the first stage's group: {rows!r}")
+    # exec names the process after the file, trailing slashes or not.
+    rows, (slash_pid,) = ps_rows("/bin/ps/", [0])
+    expect([r[4] for r in rows if r[0] == slash_pid] == ["ps"], f"/bin/ps/ is listed as ps: {rows!r}")
+    check_external(guest, "ps x", ["ps: no options or operands are supported: x"], 1, seen)
 
     step("full-screen editor: raw keys, save, quit with unsaved changes, errors")
     # The first exec of /bin/edit caches its initramfs vnode in the kernel

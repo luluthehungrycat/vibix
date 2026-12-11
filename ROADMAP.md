@@ -209,7 +209,12 @@ alarm, syslog, times, uname, uptime
    2026-12-09: each pipeline is a process group in the terminal's foreground, so Ctrl-C stops
    every stage and leaves the shell running; VISH expands `$NAME`, `${NAME}` and `$?`; PATH
    is read on every lookup. Job control (`&`, `jobs`, `fg`, `bg`, Ctrl-Z) is deferred, see
-   "Process groups and job control" below. `PATH` utilities (cp, pwd, grep, tail, ps) remain.
+   "Process groups and job control" below.
+   2026-12-11: GVIBU ships `cp`, `pwd`, `env`, `grep`, `tail` and `ps` (on the new `getprocs`
+   syscall 38), each acceptance-tested in the guest. Their limits: `cp` copies regular files
+   only (no `-r`, modes or links); `grep` patterns are literals with `.`, `*`, `^`, `$` (no
+   brackets, groups, `-E`), lines up to 4096 bytes; `env` prints (with `-i` and `NAME=value`)
+   but cannot run a command; `tail` keeps the newest 256 KiB of input; `ps` takes no options.
 6. **Graphics and a desktop** — framebuffer compositor and windowed apps.
 
 Known gaps after milestone 2: tmpfs has no `O_EXCL`, and its pages must come from the low 32 MiB

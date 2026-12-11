@@ -472,6 +472,7 @@ pub fn init() {
     // Process groups (job control: Ctrl-C reaches the foreground group)
     register(36, crate::process::sys_setpgid);
     register(37, crate::process::sys_getpgid);
+    register(38, crate::process::sys_getprocs);
 }
 
 // Signal syscall shims — delegate to signal.rs

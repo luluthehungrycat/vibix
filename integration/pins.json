@@ -3,11 +3,11 @@
   "pins": {
     "vibit": "bb4382bac5dd9a28e741fefeca22f0e94f041ac7",
     "vish": "5df26f9d36500bbaed536676e3a7fea466b61df4",
-    "gvibu": "a01b6f5e08b602301d96c2de950c5ec978666eb2"
+    "gvibu": "204d233e1e28f775332bc949caa13c1fa58b1063"
   },
   "from": {
     "vibit": "main (merge of luluthehungrycat/vibit#5)",
     "vish": "claude/job-pgrp (vish#7, review round 3)",
-    "gvibu": "main (merge of luluthehungrycat/gvibu#12)"
+    "gvibu": "claude/gate4-commands (gvibu#13 after review round 3)"
   }
 }

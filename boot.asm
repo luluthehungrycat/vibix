@@ -32,7 +32,7 @@ _start:
     ; so the 64-bit Rust kernel can read it later.
     mov [0x5000], ebx
 
-    ; ── Build 4-level page tables (identity-map first 2 MB) ───────────────
+    ; ── Build 4-level page tables (identity-map first 32 MiB) ─────────────
     mov edi, page_table_l4
     mov cr3, edi
 
@@ -51,7 +51,12 @@ _start:
 
     lea edi, [page_table_l2]
     mov eax, 0x83                       ; P | RW | PS (2 MiB huge page)
-    mov ecx, 2                          ; Map first 4 MiB (2 × 2 MiB pages)
+    ; Map the first 32 MiB (16 x 2 MiB pages): the kernel range lib.rs
+    ; keeps identity-mapped, below USER_CODE_ADDR. The image and its page
+    ; tables (.bss after the embedded kernel and initramfs) must be mapped
+    ; when paging turns on; 4 MiB stopped covering them once the initramfs
+    ; grew past ~2 MiB.
+    mov ecx, 16
 .lp:
     mov [edi], eax
     add edi, 8

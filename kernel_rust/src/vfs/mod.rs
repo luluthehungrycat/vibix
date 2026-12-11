@@ -179,7 +179,10 @@ pub struct Stat {
 //==============================================================================
 
 pub fn stat_from_vnode(vn: &Vnode, st: &mut Stat) {
-    st.st_dev = 0;
+    // One instance of each file system is mounted, so the type names the
+    // device; (st_dev, st_ino) tells files apart across mounts (cp uses it
+    // to refuse copying a file onto itself). Initramfs files all have ino 0.
+    st.st_dev = vn.fs_type as u64 + 1;
     st.st_ino = vn.ino;
     st.st_nlink = 1;
     st.st_mode = vn.mode as u32;

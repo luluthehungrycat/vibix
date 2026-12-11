@@ -1,8 +1,8 @@
 # VIBIX Syscall ABI Specification
 
-**Version:** 2.8  
+**Version:** 2.9  
 **Status:** Stable  
-**Last updated:** 2026-12-09
+**Last updated:** 2026-12-11
 
 This document defines the VIBIX system call interface — the contract between
 user-mode programs and the kernel.  Any program targeting VIBIX must follow
@@ -136,9 +136,10 @@ syscall             ; ⟶ rax = bytes written
 | 35 | `rename`   | `int rename(const char *old, const char *new)`                | ✅     |
 | 36 | `setpgid`  | `int setpgid(int pid, int pgid)`                              | ✅     |
 | 37 | `getpgid`  | `int getpgid(int pid)`                                        | ✅     |
+| 38 | `getprocs` | `int getprocs(void *buf, size_t len)`                         | ✅     |
 
 Slots 21–22 (stat/fstat) and 28–30 (signals) are in use but not yet
-documented here; 38–63 are reserved for future expansion.
+documented here; 39–63 are reserved for future expansion.
 
 ---
 
@@ -1225,10 +1226,39 @@ int getpgid(int pid);
 
 ---
 
+### 38 — getprocs
+
+```c
+int getprocs(void *buf, size_t len);
+```
+
+**Description:** Describes every process in the kernel's table (at most 64),
+including the idle task (PID 2) and exited processes not yet reaped. Writes as
+many 48-byte records as fit in `len` bytes, in table order (not sorted):
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0  | 4  | PID (little-endian) |
+| 4  | 4  | parent PID (0 for PID 1 and the idle task) |
+| 8  | 4  | process group |
+| 12 | 4  | state: 0 ready, 1 running, 2 blocked, 3 zombie (exited, unreaped) |
+| 16 | 32 | program name, NUL-padded |
+
+The program name is the last component of the path given to `exec`, cut to 31
+bytes. `fork` copies the parent's name, so a child shows its parent's name until
+it execs. PID 1 is `init` and the idle task `idle`.
+
+**Return:** the number of processes in the table, which is larger than the
+number of records written when the buffer is too small; `-EFAULT` if the buffer
+is not user memory. GVIBU `ps` prints the records.
+
+---
+
 ## Change Log
 
 | Date       | Version | Changes                                                |
 |------------|---------|--------------------------------------------------------|
+| 2026-12-11 | 2.9     | getprocs (38); exec names the process after its program; stat reports a per-file-system `st_dev` (1 + file-system type) |
 | 2026-12-09 | 2.8     | setpgid (36), getpgid (37); ioctl TIOCGPGRP/TIOCSPGRP; Ctrl-C signals every member of the terminal's foreground group |
 | 2026-12-09 | 2.7     | rename (35), EXDEV; VBFS mount check removes a second name left by an interrupted rename instead of refusing the disk |
 | 2026-12-09 | 2.6     | Persistent VBFS at /data on the ATA disk (open/unlink/mkdir/rmdir; EIO); a CPU exception in ring 3 terminates only that process (status 128 + signal) |

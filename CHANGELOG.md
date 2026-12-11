@@ -1,5 +1,63 @@
 # Changelog
 
+## 2026-12-11 (gate 4): native cp, pwd, env, grep, tail, ps
+
+### Kernel (branch `claude/proc-list`)
+- `getprocs` (38) copies the process table to user space as 48-byte records (PID, parent,
+  group, state, program name); it returns the table size so a short buffer is detected.
+- `exec` names the process after its program (`/bin/cat` → `cat`); `fork` copies the parent's
+  name instead of writing `forked`. Before, every user process was listed as `forked`.
+- `stat` reports `st_dev` = 1 + file-system type instead of 0, so `(st_dev, st_ino)` tells
+  files on different mounts apart (`cp` uses it to refuse copying a file onto itself).
+- Boot: the long-mode stub identity-maps the first 32 MiB instead of 4 MiB. With six more
+  initramfs names (each a 122 KB copy of the GVIBU binary) the kernel image grew past 4 MiB,
+  and the first access above the map after enabling paging triple-faulted (QEMU exited
+  silently). That access is `lgdt` at 0x10007b (`boot.asm`): its operand, the 64-bit GDT
+  descriptor, lies past 4 MiB (`-d int` on the first failing build: #PF at 0x10007b, CR2
+  0x4ab028; review round 2 reproduced it on its build with the descriptor at 0x4c6928). The
+  Rust kernel maps the same 32 MiB.
+
+- `make test_tty_sigint` flaked (2 of 6 runs on 6d0a617, 3 of 9 here): its summary line was
+  printed after `sti`, and a DEBUG IRQ frame dump could land inside it (`TTY TES<IRQ
+  frame>T: all Ctrl-C cases PASS`), so the exact-match check failed. The line is now printed
+  with interrupts still off: 9 of 9 pass. DEBUG builds only.
+
+### GVIBU (branch `claude/gate4-commands`)
+- `cp`, `pwd`, `env`, `grep`, `tail`, `ps` in the VIBIX multicall binary; see ROADMAP item 5
+  for their limits.
+
+### Integration
+- New step "native commands": `pwd` in `/` and `/tmp`; `env` with `-i`, overrides and a
+  refused command (125); `cp` to a file, into a directory, onto itself (refused, source
+  intact), from a directory, a missing file, onto read-only `/etc`, 60000 bytes; `grep`
+  with `-n`, `-c -v`, `-i` over three files, anchors, status 1 and 2, in a pipeline; `tail`
+  of files, several files with headers, a pipe, and 300000 bytes (past its window).
+- New step "ps": exactly `init`, `idle`, the shell and `ps` are listed, sorted; `ps` is the
+  shell's child in its own group; in `yes | ps` both stages are the shell's children in the
+  first stage's group (statuses 141 and 0). An earlier version checked `ps | cat`, whose
+  second stage could still carry the shell's name before its exec (seen under KVM); review
+  round 1 replaced it.
+- `ls /bin` lists the six new names.
+- Review round 1 (GPT-6.2 Sol) on #28: the `ps` checks no longer depend on timing (the shell
+  may be R or S; the group check uses `yes | ps`, where `ps` is the last stage, so `yes`
+  already exists in the group and cannot exit before `ps` does). `exec` names
+  `/bin/ps/` `ps` (trailing slashes ignored). New guest cases for the gvibu#13 round-1 fixes:
+  `cp keep /dev/null` refused, `cp a/keep d/keep d` keeps `d/keep`, `cp a/keep keep d`
+  refuses the just-created name, `tail -n 131073` over a 131072-line window exits 1, and a
+  `^a*…a*b$` pattern (30 stars) over 64 `a`s answers at once.
+- Review round 2 (GPT-6.2 Sol) on gvibu#13: `cp nope/keep keep d` and `cp nope/fresh a/fresh d`
+  copy the second source after the first fails (gvibu 088f1ce); with gvibu 4cbb008 the first
+  case printed `will not overwrite just-created 'd/keep'` and left `d/keep` unchanged.
+  Round 3: a failed destination open also counts as touching the name (VIBIX may create or
+  truncate before ENFILE/EMFILE), gvibu 204d233.
+- Review round 2 on #28: the docs credited `ps | cat` with the group check (now `yes | ps`)
+  and blamed the boot fault on the page tables (it is the `lgdt` operand); both corrected.
+- Review findings fixed in GVIBU 49579e1, each with a guest case that fails on 593260d:
+  `yes | head -n 131073 | tail -n 131072 | wc -l` (window cut right after a newline;
+  before: `tail: stdin: last lines exceed 256 KiB`, `0`) and `cp /dev/zero z` (before: copied
+  until `File too large`). A read error no longer leaks one file's bytes into the next file's
+  `tail` (host test).
+
 ## 2026-12-09 (night, gate 3): process groups, Ctrl-C per job, shell parameters
 
 ### Kernel (branch `claude/pgrp-sigint`)
