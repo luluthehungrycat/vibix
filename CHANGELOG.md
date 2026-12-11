@@ -50,7 +50,14 @@
   still ignoring SIGINT. Limit, documented: a terminal VISH that *leads* a pipeline
   (`vish > /dev/ttyS0 | yes > /dev/null`) cannot tell that from being started alone, so it
   gives its own jobs their own groups; Ctrl-C at its prompt reaches only those, and the later
-  stages run until it exits, after which Ctrl-C ends them (acceptance checks this).
+  stages run until it exits, after which Ctrl-C ends them (acceptance checks this), as in
+  other job-control shells.
+- Review round 3 (vish 5df26f9): a first stage killed by Ctrl-C before its `setpgid` closed
+  the readiness pipe, and the shell took its PID as the job's group although the group never
+  existed; later stages stayed in the shell's group and the next Ctrl-C killed the shell. The
+  shell now takes the group only if `getpgid(pid) == pid`; otherwise the next stage starts
+  it. Probe with a widened window (`true | yes > /dev/null`, Ctrl-C twice): before, VIBIT
+  respawned the shell; after, both stages exit 130 and the shell prompts.
 - Each pipeline is one process group made the foreground for its lifetime (except the limit
   above for a nested shell leading a pipeline); the shell takes
   the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
