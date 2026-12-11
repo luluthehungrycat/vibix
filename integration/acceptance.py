@@ -826,6 +826,11 @@ def scenario(guest: Guest, log):
     # stay in the outer job's group, so Ctrl-C reaches the inner `yes` and the
     # inner shell (before: they left the group and the job ran on).
     interrupt_job(guest, "echo 'yes > /dev/null' | vish", 2, seen, finished=1)
+    # A terminal shell that is a later stage of the foreground job stays in
+    # it (review round 2: it made a group of its own, so Ctrl-C killed only
+    # it, `yes` ran on behind a dead foreground group and the outer shell
+    # never prompted again). Ctrl-C at the nested prompt ends both stages.
+    interrupt_job(guest, "yes > /dev/null | vish < /dev/ttyS0", 2, seen)
     check_external(guest, "echo before jobs", ["before jobs"], 0, seen)
     base_heap = guest.heap[-1]
     interrupt_job(guest, "yes | head -n 999999999 > /dev/null", 2, seen)   # no stage reads the tty

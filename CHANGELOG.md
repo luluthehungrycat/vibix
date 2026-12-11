@@ -27,6 +27,11 @@
 - `/bin/pgjoin` no longer depends on timing: pipes hold the leader alive until its group
   exists, prove it has exited (EOF) before the join, and hold the second child alive through
   `getpgid`. The zombie-excluding control still fails (`join err group other self err`).
+- Review (round 2): the -EAGAIN return also fired for a signal the kernel defers while a
+  handler runs, so a reader inside a handler would retry `read()` forever instead of
+  blocking. It now fires only when the next syscall entry acts on a pending signal
+  (`signal::acts_at_next_syscall`). New `test_tty_sigint` case `deferred-signal` (fails with
+  the round-1 check).
 
 ### VISH (branch `claude/job-pgrp`)
 - Review fixes: the shell ignores SIGINT from `fork` until the job owns the terminal, so a
@@ -34,6 +39,12 @@
   the kernel drops a SIGINT raised while ignored); a VISH whose stdin is not a terminal
   (`echo 'yes > /dev/null' | vish`) keeps its inherited group and makes none, so Ctrl-C
   reaches it and its children (before: the job ran on, acceptance timed out).
+- Review round 2 (vish 1f28c74): the forked child restores SIGINT and joins its group before
+  the shell makes that group foreground (a readiness pipe orders it), so no Ctrl-C reaches
+  a child that still ignores it; a terminal VISH that is a later stage of the foreground job
+  (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
+  stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
+  behind a dead foreground group).
 - Each pipeline is one process group made the foreground for its lifetime; the shell takes
   the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
   shell keeps running.
