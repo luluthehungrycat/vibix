@@ -478,6 +478,54 @@ pub fn sys_getpgid(pid: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
     }
 }
 
+/// The name `ps` shows for an image loaded from `path`: its last component,
+/// cut to 31 bytes and NUL-padded.
+fn program_name(path: &[u8]) -> [u8; 32] {
+    let base = match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &path[slash + 1..],
+        None => path,
+    };
+    let mut name = [0u8; 32];
+    let len = core::cmp::min(base.len(), name.len() - 1);
+    name[..len].copy_from_slice(&base[..len]);
+    name
+}
+
+/// Size of one record written by `getprocs` (38).
+pub const PROC_RECORD_SIZE: usize = 48;
+
+/// getprocs(buf, len) (syscall 38): describe every process in the table.
+///
+/// Writes as many 48-byte records as fit in `len` bytes, in table order:
+/// `u32 pid, u32 ppid, u32 pgid, u32 state` (0 ready, 1 running,
+/// 2 blocked, 3 zombie) then the NUL-padded 32-byte program name.
+/// Returns the number of processes in the table, which is larger than the
+/// number written when the buffer was too small. -EFAULT if the buffer is
+/// not user memory.
+pub fn sys_getprocs(buf: u64, len: u64, _a3: u64, _a4: u64) -> u64 {
+    if !user_range_ok(buf, len) {
+        return (-14i64) as u64;
+    }
+    let capacity = (len as usize) / PROC_RECORD_SIZE;
+    let mut total = 0usize;
+    unsafe {
+        for p in PROCESS_TABLE.slots.iter().flatten() {
+            if total < capacity {
+                let mut record = [0u8; PROC_RECORD_SIZE];
+                record[0..4].copy_from_slice(&(p.pid as u32).to_le_bytes());
+                record[4..8].copy_from_slice(&(p.parent_pid as u32).to_le_bytes());
+                record[8..12].copy_from_slice(&(p.pgid as u32).to_le_bytes());
+                record[12..16].copy_from_slice(&(p.state as u32).to_le_bytes());
+                record[16..48].copy_from_slice(&p.name);
+                let dst = (buf as *mut u8).add(total * PROC_RECORD_SIZE);
+                core::ptr::copy_nonoverlapping(record.as_ptr(), dst, PROC_RECORD_SIZE);
+            }
+            total += 1;
+        }
+    }
+    total as u64
+}
+
 /// Whether group `pgid` exists: it has a user process other than PID 1 that
 /// is not reaped yet (an exited, unreaped member counts, as for setpgid).
 pub fn group_exists(pgid: u64) -> bool {
@@ -1614,16 +1662,8 @@ pub fn sys_fork() -> i64 {
                     in_signal: false,
                     sigframe_rsp: 0,
                     stack_low: parent.stack_low,
-                    name: {
-                        let mut n = [0u8; 32];
-                        let bytes = b"forked\0";
-                        let mut i = 0;
-                        while i < bytes.len() {
-                            n[i] = bytes[i];
-                            i += 1;
-                        }
-                        n
-                    },
+                    // A child runs its parent's program until it execs.
+                    name: parent.name,
                     fd_table: parent.fd_table,
                     cwd: parent.cwd,
                 });
@@ -1884,6 +1924,7 @@ pub fn sys_exec(path: u64, argv: u64, envp: u64) -> i64 {
         );
     }
 
+    proc.name = program_name(path_slice);
     proc.brk = BRK_START;
     proc.errno = 0;
     proc.sig_pending = 0; // fresh signal state for new program

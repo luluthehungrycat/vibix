@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-11 (gate 4): native cp, pwd, env, grep, tail, ps
+
+### Kernel (branch `claude/proc-list`)
+- `getprocs` (38) copies the process table to user space as 48-byte records (PID, parent,
+  group, state, program name); it returns the table size so a short buffer is detected.
+- `exec` names the process after its program (`/bin/cat` → `cat`); `fork` copies the parent's
+  name instead of writing `forked`. Before, every user process was listed as `forked`.
+- `stat` reports `st_dev` = 1 + file-system type instead of 0, so `(st_dev, st_ino)` tells
+  files on different mounts apart (`cp` uses it to refuse copying a file onto itself).
+- Boot: the long-mode stub identity-maps the first 32 MiB instead of 4 MiB. With six more
+  initramfs names (each a 122 KB copy of the GVIBU binary) the boot page tables in `.bss`
+  moved past 4 MiB and the first access after enabling paging triple-faulted (QEMU exited
+  silently, `-d int`: #PF at 0x10007b, CR2 0x4ab028). The Rust kernel maps the same 32 MiB.
+
+### GVIBU (branch `claude/gate4-commands`)
+- `cp`, `pwd`, `env`, `grep`, `tail`, `ps` in the VIBIX multicall binary; see ROADMAP item 5
+  for their limits.
+
+### Integration
+- New step "native commands": `pwd` in `/` and `/tmp`; `env` with `-i`, overrides and a
+  refused command (125); `cp` to a file, into a directory, onto itself (refused, source
+  intact), from a directory, a missing file, onto read-only `/etc`, 60000 bytes; `grep`
+  with `-n`, `-c -v`, `-i` over three files, anchors, status 1 and 2, in a pipeline; `tail`
+  of files, several files with headers, a pipe, and 300000 bytes (past its window).
+- New step "ps": exactly `init`, `idle`, the shell and `ps` are listed, sorted; `ps` is the
+  shell's child in its own group; in `ps | cat` both stages are the shell's children in the
+  first stage's group (the second may still carry the shell's name if it has not exec'd yet;
+  this was observed under KVM).
+- `ls /bin` lists the six new names. KVM: PASS, 451 external commands (389 before).
+
 ## 2026-12-09 (night, gate 3): process groups, Ctrl-C per job, shell parameters
 
 ### Kernel (branch `claude/pgrp-sigint`)
