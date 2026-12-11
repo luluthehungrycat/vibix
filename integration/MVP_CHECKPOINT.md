@@ -11,9 +11,9 @@ and gvibu#13 are fixed (round 3 found one more in gvibu#13, fixed); gvibu#13 gre
 
 | repo  | main     | head under review | PR |
 |-------|----------|-------------------|----|
-| vibix | 38323a6  | `claude/pgrp-sigint` 5e02e1b; `claude/proc-list` (this file) | #27 → main, #28 → #27 |
+| vibix | 38323a6  | `claude/pgrp-sigint` 2fca833; `claude/proc-list` (this file) | #27 → main, #28 → #27 |
 | vibit | bb4382b  | main (pinned)     | — |
-| vish  | eab82f2  | `claude/job-pgrp` a8417d7 (pinned) | #7 |
+| vish  | eab82f2  | `claude/job-pgrp` 5df26f9 (pinned) | #7 |
 | gvibu | a01b6f5  | `claude/gate4-commands` 204d233 (pinned) | #13 |
 
 Merge order: #27 → #28; vish#7 and gvibu#13 with #28.
