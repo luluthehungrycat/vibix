@@ -373,9 +373,12 @@ impl Tty {
             // A signal is pending: a Ctrl-C handled by the process_input()
             // above signalled the caller's own group while it was running.
             // Blocking now would sleep through it until another key arrives;
-            // return -EAGAIN so it is delivered on the way back to user mode
-            // (an ignored one is dropped there and the caller reads again).
-            if proc.sig_pending != 0 {
+            // return -EAGAIN so it is handled at the next syscall entry (an
+            // ignored one is dropped there and the caller reads again). A
+            // signal the kernel defers (a handler is running) stays pending
+            // there, so it must not stop the read from blocking: the
+            // caller would retry forever.
+            if crate::signal::acts_at_next_syscall(proc) {
                 return -(EAGAIN as isize);
             }
             proc.state = crate::process::ProcessState::Blocked;
@@ -677,11 +680,30 @@ pub fn self_test_ctrlc(serial: &mut crate::serial::SerialPort, live_pid: u64) ->
         "running-reader",
         result == -(EAGAIN as isize) && still_running && tty.waiting_pid == 0,
     );
+
+    // 6. The same, but a signal handler is running: the kernel defers the
+    //    SIGINT until the handler returns, so read() must block (otherwise
+    //    the caller's retry loop would spin) and record the reader.
+    let saved_in_signal = process_mut_if(live_pid).map(|p| p.in_signal).unwrap_or(false);
+    if let Some(proc) = process_mut_if(live_pid) {
+        proc.state = ProcessState::Running;
+        proc.sig_pending = saved_pending | sigint;
+        proc.in_signal = true;
+    }
+    prime(tty, 0);
+    tty.line_len = 0;
+    let result = tty.read(&mut byte);
+    let blocked = process_mut_if(live_pid).map(|p| p.state == ProcessState::Blocked).unwrap_or(false);
+    report(
+        "deferred-signal",
+        result == -(EAGAIN as isize) && blocked && tty.waiting_pid == live_pid,
+    );
     crate::process::debug_set_current_pid(saved_current);
 
     if let Some(proc) = process_mut_if(live_pid) {
         proc.state = saved_state;
         proc.sig_pending = saved_pending;
+        proc.in_signal = saved_in_signal;
     }
     // Print before interrupts come back: a DEBUG IRQ frame dump could
     // otherwise land inside this line and hide it from the harness (seen as

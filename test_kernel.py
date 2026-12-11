@@ -1476,6 +1476,7 @@ def test_tty_sigint():
             "TTY TEST: nonblocked-owner Ctrl-C PASS": "live non-blocked waiting PID",
             "TTY TEST: blocked-owner Ctrl-C PASS": "blocked foreground reader",
             "TTY TEST: running-reader Ctrl-C PASS": "reader with SIGINT pending does not block",
+            "TTY TEST: deferred-signal Ctrl-C PASS": "reader inside a signal handler blocks despite a deferred SIGINT",
             "TTY TEST: all Ctrl-C cases PASS": "all deterministic TTY cases",
         }
         ok = True

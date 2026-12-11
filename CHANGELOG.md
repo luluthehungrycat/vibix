@@ -10,9 +10,12 @@
 - `stat` reports `st_dev` = 1 + file-system type instead of 0, so `(st_dev, st_ino)` tells
   files on different mounts apart (`cp` uses it to refuse copying a file onto itself).
 - Boot: the long-mode stub identity-maps the first 32 MiB instead of 4 MiB. With six more
-  initramfs names (each a 122 KB copy of the GVIBU binary) the boot page tables in `.bss`
-  moved past 4 MiB and the first access after enabling paging triple-faulted (QEMU exited
-  silently, `-d int`: #PF at 0x10007b, CR2 0x4ab028). The Rust kernel maps the same 32 MiB.
+  initramfs names (each a 122 KB copy of the GVIBU binary) the kernel image grew past 4 MiB,
+  and the first access above the map after enabling paging triple-faulted (QEMU exited
+  silently). That access is `lgdt` at 0x10007b (`boot.asm`): its operand, the 64-bit GDT
+  descriptor, lies past 4 MiB (`-d int` on the first failing build: #PF at 0x10007b, CR2
+  0x4ab028; review round 2 reproduced it on its build with the descriptor at 0x4c6928). The
+  Rust kernel maps the same 32 MiB.
 
 - `make test_tty_sigint` flaked (2 of 6 runs on 6d0a617, 3 of 9 here): its summary line was
   printed after `sti`, and a DEBUG IRQ frame dump could land inside it (`TTY TES<IRQ
@@ -30,9 +33,10 @@
   with `-n`, `-c -v`, `-i` over three files, anchors, status 1 and 2, in a pipeline; `tail`
   of files, several files with headers, a pipe, and 300000 bytes (past its window).
 - New step "ps": exactly `init`, `idle`, the shell and `ps` are listed, sorted; `ps` is the
-  shell's child in its own group; in `ps | cat` both stages are the shell's children in the
-  first stage's group (the second may still carry the shell's name if it has not exec'd yet;
-  this was observed under KVM).
+  shell's child in its own group; in `yes | ps` both stages are the shell's children in the
+  first stage's group (statuses 141 and 0). An earlier version checked `ps | cat`, whose
+  second stage could still carry the shell's name before its exec (seen under KVM); review
+  round 1 replaced it.
 - `ls /bin` lists the six new names.
 - Review round 1 (GPT-6.2 Sol) on #28: the `ps` checks no longer depend on timing (the shell
   may be R or S; the group check uses `yes | ps`, where `ps` is the last stage, so `yes`
@@ -44,6 +48,10 @@
 - Review round 2 (GPT-6.2 Sol) on gvibu#13: `cp nope/keep keep d` and `cp nope/fresh a/fresh d`
   copy the second source after the first fails (gvibu 088f1ce); with gvibu 4cbb008 the first
   case printed `will not overwrite just-created 'd/keep'` and left `d/keep` unchanged.
+  Round 3: a failed destination open also counts as touching the name (VIBIX may create or
+  truncate before ENFILE/EMFILE), gvibu 204d233.
+- Review round 2 on #28: the docs credited `ps | cat` with the group check (now `yes | ps`)
+  and blamed the boot fault on the page tables (it is the `lgdt` operand); both corrected.
 - Review findings fixed in GVIBU 49579e1, each with a guest case that fails on 593260d:
   `yes | head -n 131073 | tail -n 131072 | wc -l` (window cut right after a newline;
   before: `tail: stdin: last lines exceed 256 KiB`, `0`) and `cp /dev/zero z` (before: copied
@@ -77,6 +85,11 @@
 - `/bin/pgjoin` no longer depends on timing: pipes hold the leader alive until its group
   exists, prove it has exited (EOF) before the join, and hold the second child alive through
   `getpgid`. The zombie-excluding control still fails (`join err group other self err`).
+- Review (round 2): the -EAGAIN return also fired for a signal the kernel defers while a
+  handler runs, so a reader inside a handler would retry `read()` forever instead of
+  blocking. It now fires only when the next syscall entry acts on a pending signal
+  (`signal::acts_at_next_syscall`). New `test_tty_sigint` case `deferred-signal` (fails with
+  the round-1 check).
 
 ### VISH (branch `claude/job-pgrp`)
 - Review fixes: the shell ignores SIGINT from `fork` until the job owns the terminal, so a
@@ -84,6 +97,12 @@
   the kernel drops a SIGINT raised while ignored); a VISH whose stdin is not a terminal
   (`echo 'yes > /dev/null' | vish`) keeps its inherited group and makes none, so Ctrl-C
   reaches it and its children (before: the job ran on, acceptance timed out).
+- Review round 2 (vish 1f28c74): the forked child restores SIGINT and joins its group before
+  the shell makes that group foreground (a readiness pipe orders it), so no Ctrl-C reaches
+  a child that still ignores it; a terminal VISH that is a later stage of the foreground job
+  (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
+  stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
+  behind a dead foreground group).
 - Each pipeline is one process group made the foreground for its lifetime; the shell takes
   the terminal back after reaping every stage. Ctrl-C kills every stage (status 130) and the
   shell keeps running.
