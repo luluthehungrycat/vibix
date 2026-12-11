@@ -653,12 +653,15 @@ pub fn self_test_ctrlc(serial: &mut crate::serial::SerialPort, live_pid: u64) ->
         proc.state = saved_state;
         proc.sig_pending = saved_pending;
     }
+    // Print before interrupts come back: a DEBUG IRQ frame dump could
+    // otherwise land inside this line and hide it from the harness (seen as
+    // "TTY TES<IRQ frame>T: all Ctrl-C cases PASS", 3 of 9 runs).
+    serial.writestrs(&["TTY TEST: all Ctrl-C cases ", if all { "PASS\n" } else { "FAIL\n" }]);
     unsafe {
         core::ptr::write_volatile(&raw mut crate::process::should_schedule, saved_schedule);
         if flags & 0x200 != 0 {
             core::arch::asm!("sti", options(nostack));
         }
     }
-    serial.writestrs(&["TTY TEST: all Ctrl-C cases ", if all { "PASS\n" } else { "FAIL\n" }]);
     all
 }

@@ -14,6 +14,11 @@
   moved past 4 MiB and the first access after enabling paging triple-faulted (QEMU exited
   silently, `-d int`: #PF at 0x10007b, CR2 0x4ab028). The Rust kernel maps the same 32 MiB.
 
+- `make test_tty_sigint` flaked (2 of 6 runs on 6d0a617, 3 of 9 here): its summary line was
+  printed after `sti`, and a DEBUG IRQ frame dump could land inside it (`TTY TES<IRQ
+  frame>T: all Ctrl-C cases PASS`), so the exact-match check failed. The line is now printed
+  with interrupts still off: 9 of 9 pass. DEBUG builds only.
+
 ### GVIBU (branch `claude/gate4-commands`)
 - `cp`, `pwd`, `env`, `grep`, `tail`, `ps` in the VIBIX multicall binary; see ROADMAP item 5
   for their limits.
