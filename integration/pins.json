@@ -2,12 +2,12 @@
   "comment": "Exact sibling revisions for `build.py --pinned` (release-candidate builds). VIBIX itself is its own clean HEAD. Update a pin only together with an acceptance run on it; each pin names the branch/PR it came from.",
   "pins": {
     "vibit": "bb4382bac5dd9a28e741fefeca22f0e94f041ac7",
-    "vish": "5df26f9d36500bbaed536676e3a7fea466b61df4",
-    "gvibu": "204d233e1e28f775332bc949caa13c1fa58b1063"
+    "vish": "61ded98e5b1d2f9af39ed9fb72dc26e65072de0e",
+    "gvibu": "a153926ead30f3df83eca4a795cdaf91b3a5b437"
   },
   "from": {
     "vibit": "main (merge of luluthehungrycat/vibit#5)",
-    "vish": "claude/job-pgrp (vish#7, review round 3)",
-    "gvibu": "claude/gate4-commands (gvibu#13 after review round 3)"
+    "vish": "main (merge of luluthehungrycat/vish#7)",
+    "gvibu": "main (merge of luluthehungrycat/gvibu#13)"
   }
 }

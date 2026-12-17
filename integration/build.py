@@ -175,12 +175,17 @@ def pinned_sources(manifest, checkouts, out: Path):
     return paths, states
 
 
-def main() -> int:
+def parser() -> argparse.ArgumentParser:
+    """Command-line options; walkthrough.py parses the documented build command with it."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=HERE / "out")
     parser.add_argument("--pinned", action="store_true",
                         help="build from integration/pins.json and a clean vibix HEAD via git archive")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = parser().parse_args()
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 

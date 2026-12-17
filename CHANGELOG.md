@@ -1,5 +1,70 @@
 # Changelog
 
+## 2026-12-11 (gate 5): release-candidate acceptance and walkthrough
+
+### Docs (branch `claude/gate5-rc`)
+- `docs/WALKTHROUGH.md`: a 20-minute tour a person types at the VIBIX prompt: build with
+  `build.py --pinned`, make a `/data` disk, boot with `-serial mon:stdio` (Ctrl-C goes to the
+  guest; Ctrl-A X leaves QEMU), the boot lines, `echo`/`printenv`/`ls`/`cat`, history, `$?`,
+  `export` and expansion, files in `/tmp` (`cp`, `mv`, `grep`, errors), pipelines with their
+  exit statuses (141 for `yes`), the editor, Ctrl-C (130 for every stage), `ps`, `/data`
+  across a power-off, `poweroff`.
+- README links it; ROADMAP item 5 records the release candidate.
+- Review notes from gate 4, worded more exactly here: in a nested VISH that leads a pipeline,
+  Ctrl-C while one of its jobs runs ends only that job, while Ctrl-C at its idle prompt ends it
+  and the rest of the outer pipeline (130 each); a stage refused because the readiness pipe
+  could not be made has status 126, and the pipeline's status is still its last stage's.
+
+### Integration
+- `integration/walkthrough.py` checks the document: it boots the kernel twice on one fresh
+  disk, types every `vish$` line and compares output and exit statuses (`[exit …]`, else all
+  0), drives the editor with the listed keys, finds the boot lines, and requires `poweroff`
+  to end each boot. It then runs the document's own QEMU command in a pseudo-terminal: boot
+  to the prompt, Ctrl-C reaches VIBIX (status 130) and QEMU keeps running, `poweroff` ends
+  QEMU with status 0. Negative controls: a wrong output line or a wrong exit status in a copy
+  of the document fails (`--doc`).
+- Review round 1 (GPT-6.2 Sol) on #29 found three blockers, fixed: part 0 wrote to `out/rc`,
+  an untracked directory that made `build.py --pinned` refuse the checkout (now the ignored
+  `integration/out/rc`, also in the checker's console run); a relabelled or missing block was
+  skipped (the checker now requires the whole tour, `TOUR_LAYOUT`); boot lines were found
+  anywhere in the serial log, editor statuses as substrings, and a `poweroff` exit status was
+  not checked (now: whole lines of that boot, the whole settled status row, and the status
+  VIBIT reaps the shell with, 250, written `[exit 250]`). Negative controls, each failing for
+  its own reason: fence relabelled `text` with a wrong grep count, QEMU-only document, a shell
+  line expected in boot 2, `col 1` for `col 10`, `Wrote 19 byte`, an intermediate editor
+  state, `[exit 99]` and a missing `[exit 250]` at `poweroff`.
+- Review round 2 on #29: a ```text block with shell commands (count-preserving swap) was
+  skipped, now refused; the `poweroff` lines were matched as a set, so one actual line could
+  satisfy two expected ones, now in order and line for line; part 0's `--out`, `mkfs` disk and
+  QEMU `-kernel`/`-drive` must name the same files. Records: gate 5 is an automated PASS, and
+  the human walkthrough sign-off that #14 requires is recorded as pending.
+- Review round 3 on #29: unlabelled fences and labels such as `shell-session` were not read,
+  so a swap into them still skipped the pipelines; every fence is now read. The `poweroff`
+  lines were an ordered subsequence, so a dropped line passed; the whole transcript is now
+  compared (kernel lifecycle lines left out as everywhere, VIBIT's reap line being the
+  `[exit 250]`), which also put the missing `VIBIT: poweroff` line into the document. Part 0's
+  paths are read from part 0's own block, not from a later example.
+- Review round 4 on #29: both checker boots used a 16 MiB disk whatever part 0 said, so a
+  different `--size-mib` with the 16 MiB boot lines unchanged passed; the disks now have part
+  0's size (a 32 MiB part 0 fails at the boot-1 mount line).
+- Review round 5 on #29: the checker read the first of two `--size-mib` options, `vbfs.py`
+  the last; part 0 must now give each option it reads exactly once.
+- Review round 6 on #29: counting option tokens missed `--size-mib=32` (and argparse
+  abbreviations such as `--size=32`). The checker now parses part 0's commands with the
+  tools' own option parsers (`build.parser()`, `vbfs.parser()`, split out of their `main`),
+  so it formats the disk the documented commands would make; QEMU's `-kernel` and `-drive`
+  must each appear once.
+- Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
+- RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
+  same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that
+  build (43 commands, 2 boots, console check); acceptance KVM + TCG PASS on that build, 488
+  external commands over 9 boots each. Earlier evidence, on the first draft:
+- RC evidence: two pinned builds byte-identical (`vibix.elf` 3a6a448e…, `initramfs.tar`
+  5ab504ff…, the same bytes as the reviewed #28 pins); acceptance KVM + TCG PASS, 488
+  external commands; walkthrough KVM + TCG PASS (43 commands, 2 boots, console check);
+  `make test`, `test_vibit`, `test_tty_sigint` (3/3), `test_elf_rollback`,
+  `test_exec_argv_env`, `test_vibit_rust`, `test_vibit_rust_shell`: rc 0.
+
 ## 2026-12-11 (gate 4): native cp, pwd, env, grep, tail, ps
 
 ### Kernel (branch `claude/proc-list`)
@@ -103,13 +168,13 @@
   (`yes > /dev/null | vish < /dev/ttyS0`) stays in it, so Ctrl-C at its prompt ends both
   stages and the outer shell prompts again (before: only the inner shell died, `yes` ran on
   behind a dead foreground group).
-- Review round 3 (vish a8417d7): without the readiness pipe a job is no longer started
-  (status 126) instead of falling back to an order that could hand the terminal to a child
+- Review round 3 (vish a8417d7): without the readiness pipe a stage is no longer started
+  (status 126 for that stage) instead of falling back to an order that could hand the terminal to a child
   still ignoring SIGINT. Limit, documented: a terminal VISH that *leads* a pipeline
   (`vish > /dev/ttyS0 | yes > /dev/null`) cannot tell that from being started alone, so it
-  gives its own jobs their own groups; Ctrl-C at its prompt reaches only those, and the later
-  stages run until it exits, after which Ctrl-C ends them (acceptance checks this), as in
-  other job-control shells.
+  gives its own jobs their own groups; Ctrl-C while one of its jobs runs reaches only that
+  job, Ctrl-C at its idle prompt ends it and the later stages, and after `exit` Ctrl-C ends
+  the later stages (acceptance checks this), as in other job-control shells.
 - Review round 3 (vish 5df26f9): a first stage killed by Ctrl-C before its `setpgid` closed
   the readiness pipe, and the shell took its PID as the job's group although the group never
   existed; later stages stayed in the shell's group and the next Ctrl-C killed the shell. The
