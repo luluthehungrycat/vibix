@@ -44,6 +44,9 @@
   compared (kernel lifecycle lines left out as everywhere, VIBIT's reap line being the
   `[exit 250]`), which also put the missing `VIBIT: poweroff` line into the document. Part 0's
   paths are read from part 0's own block, not from a later example.
+- Review round 4 on #29: both checker boots used a 16 MiB disk whatever part 0 said, so a
+  different `--size-mib` with the 16 MiB boot lines unchanged passed; the disks now have part
+  0's size (a 32 MiB part 0 fails at the boot-1 mount line).
 - Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
 - RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
   same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that

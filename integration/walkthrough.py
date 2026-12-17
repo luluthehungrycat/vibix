@@ -194,10 +194,10 @@ def tour_blocks(doc_blocks):
     return tour
 
 
-def replay(args, doc_blocks, log):
+def replay(args, doc_blocks, disk_mib, log):
     tour = tour_blocks(doc_blocks)
     disk = Path(tempfile.mkdtemp(prefix="walkthrough-")) / "data.img"
-    vbfs.mkfs(disk, 16)
+    vbfs.mkfs(disk, disk_mib)
     guest, state, boots, typed, processes = None, "off", 0, 0, 0
     seen = set()
     try:
@@ -242,8 +242,10 @@ def qemu_command(text: str):
     raise A.Failure("no qemu-system-x86_64 command in the document")
 
 
-def setup_paths(text: str, argv):
-    """Part 0's build output, disk image and QEMU command must name the same files."""
+def setup_paths(text: str, argv) -> int:
+    """Part 0's build output, disk image and QEMU command must name the same files.
+
+    Returns the disk size part 0 formats, in MiB: both boots use a disk of that size."""
     part0 = [lines for kind, lines in blocks(text)
              if kind == "sh" and any("build.py" in l for l in lines)]
     A.expect(bool(part0), "part 0 has no build.py command")
@@ -257,9 +259,12 @@ def setup_paths(text: str, argv):
     A.expect(out == RC_OUT, f"part 0 builds into {out}, expected {RC_OUT}")
     A.expect(kernel == out / "vibix.elf", f"QEMU boots {kernel}, but part 0 builds {out / 'vibix.elf'}")
     A.expect(Path(drive.get("file", "")) == disk, f"QEMU uses disk {drive.get('file')}, but part 0 formats {disk}")
+    size = after("--size-mib")
+    A.expect(size.isdigit() and int(size) > 0, f"part 0 formats a disk of {size!r} MiB")
+    return int(size)
 
 
-def console(args, text: str, log):
+def console(args, text: str, disk_mib, log):
     """Run the document's QEMU command in a pseudo-terminal, as a person would."""
     argv = qemu_command(text)
     argv[0] = args.qemu
@@ -268,7 +273,7 @@ def console(args, text: str, log):
     work = Path(tempfile.mkdtemp(prefix="walkthrough-console-"))
     (work / RC_OUT).mkdir(parents=True)
     os.symlink(args.kernel.resolve(), work / RC_OUT / "vibix.elf")
-    vbfs.mkfs(work / RC_OUT / "data.img", 16)
+    vbfs.mkfs(work / RC_OUT / "data.img", disk_mib)
     master, slave = pty.openpty()
     proc = subprocess.Popen(argv, cwd=work, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
@@ -320,9 +325,9 @@ def main() -> int:
     args = parser.parse_args()
     text = args.doc.read_text()
     try:
-        setup_paths(text, qemu_command(text))
-        replay(args, blocks(text), print)
-        console(args, text, print)
+        disk_mib = setup_paths(text, qemu_command(text))
+        replay(args, blocks(text), disk_mib, print)
+        console(args, text, disk_mib, print)
     except A.Failure as error:
         print(f"FAIL ({args.accel}): {error}")
         return 1
