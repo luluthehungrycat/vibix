@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Check docs/WALKTHROUGH.md against a real guest.
 
-Boots the given kernel twice on a fresh VBFS disk and replays the walkthrough:
-every `vish$` line of a ```vish block is typed and its output and exit
-statuses compared, ```edit blocks drive the editor with the listed keys,
-```boot blocks are looked for in the boot output, and `poweroff` must end the
-boot. Then the document's own qemu-system-x86_64 command is run in a
-pseudo-terminal to show that a person typing at it gets the prompt, that
-Ctrl-C reaches VIBIX instead of stopping QEMU, and that poweroff ends QEMU.
+Boots the given kernel twice on a fresh VBFS disk and replays the walkthrough.
+The document must contain the whole tour (TOUR_LAYOUT: the boot, vish and edit
+blocks in order, with their command and line counts), so a renamed or dropped
+block fails instead of being skipped. Every `vish$` line is typed and its
+output lines and exit statuses compared; ```edit blocks drive the editor and
+compare the whole status row; each ```boot block starts a new boot and its
+lines must be whole lines of that boot's output; `poweroff` must end the boot,
+and its `[exit N]` is the status VIBIT reaped the shell with (QEMU must exit 0).
+Then the document's own qemu-system-x86_64 command is run in a pseudo-terminal
+to show that a person typing at it gets the prompt, that Ctrl-C reaches VIBIX
+instead of stopping QEMU, and that poweroff ends QEMU.
 
 Block grammar (see the document's "How to read the blocks"):
   vish$ CMD      a command; the following lines up to the next one are its output
@@ -36,6 +40,19 @@ import vbfs  # noqa: E402
 DOC = HERE.parent / "docs" / "WALKTHROUGH.md"
 FENCE = re.compile(r"^```(\w+)\n(.*?)^```", re.S | re.M)
 EXIT_MARK = re.compile(r"^\[exit((?: \d+)+)\]$")
+EDITOR_STATUS = re.compile(r"\x1b\[25;1H\x1b\[7m([^\x1b\r\n]*)\x1b\[m")
+SHELL_REAP = re.compile(r"VIBIT: reaped child \d+ status (\d+)")
+RC_OUT = Path("integration/out/rc")
+# The checked tour is parts 1–6, not an arbitrary Markdown transcript.
+# Count commands in shell blocks and lines in boot/editor blocks, in order.
+TOUR_LAYOUT = (
+    ("boot", 5), ("vish", 4), ("vish", 5),          # 1. Boot and shell
+    ("vish", 15), ("vish", 2),                       # 2. /tmp
+    ("vish", 3),                                    # 3. Pipelines
+    ("edit", 6), ("vish", 1),                         # 4. Editor
+    ("vish", 2), ("vish", 1),                         # 5. Ctrl-C and ps
+    ("vish", 4), ("boot", 2), ("vish", 5),            # 6. Persistence
+)
 KEYS = {
     "Enter": b"\r", "Up": b"\x1b[A", "Down": b"\x1b[B", "Home": b"\x1b[H", "End": b"\x1b[F",
     "Delete": b"\x1b[3~", "Ctrl-S": b"\x13", "Ctrl-Q": b"\x11",
@@ -77,8 +94,9 @@ def commands(lines):
             raise A.Failure(f"vish block starts with output: {line!r}")
         elif line == "^C":
             out[-1][3] = True
-        elif EXIT_MARK.match(line):
-            out[-1][2] = [int(n) for n in EXIT_MARK.match(line).group(1).split()]
+        elif match := EXIT_MARK.fullmatch(line):
+            A.expect(out[-1][2] is None, f"duplicate exit marker for {out[-1][0]!r}")
+            out[-1][2] = [int(n) for n in match.group(1).split()]
         else:
             out[-1][1].append(line)
     return out
@@ -93,8 +111,11 @@ def run_command(guest, command, expected, statuses, interrupt, seen, log):
     if command == "poweroff":
         start = len(guest.text)
         A.poweroff(guest, log, seen)
+        lines = guest.text[start:].replace("\r", "").splitlines()
+        reaps = [int(m.group(1)) for line in lines if (m := SHELL_REAP.fullmatch(line))]
+        A.expect(reaps == statuses, f"poweroff: VIBIT reaped VISH with {reaps}, expected {statuses}")
         for line in expected:
-            A.expect(line in guest.text[start:], f"poweroff: {line!r} not printed")
+            A.expect(line in lines, f"poweroff: {line!r} not printed")
         return "off"
     if interrupt:
         start = len(guest.text)
@@ -123,14 +144,26 @@ def run_command(guest, command, expected, statuses, interrupt, seen, log):
     return "on"
 
 
+def wait_editor_status(guest, expected, start):
+    def matches(text):
+        rows = EDITOR_STATUS.findall(text[start:])
+        return bool(rows) and rows[-1].strip() == expected
+
+    guest.wait_for(f"editor status {expected!r}", matches, 10 * guest.scale)
+    # Keys may be drawn one at a time; the row that stays must be the expected one.
+    guest.settle(0.3)
+    rows = EDITOR_STATUS.findall(guest.text[start:])
+    A.expect(rows[-1].strip() == expected,
+             f"editor status {expected!r} was only passing; it ends as {rows[-1].strip()!r}")
+
+
 def run_edit(guest, lines, seen):
     first, *rest = lines
     command, status = (part.strip() for part in first.split("→"))
     A.expect(command.startswith(A.PROMPT), f"edit block must start with a command: {first!r}")
     start = len(guest.text)
     guest.send(command[len(A.PROMPT):])
-    guest.wait_for(f"editor status {status!r}",
-                   lambda t: status in A.SCREEN_CONTROL.sub("", t[start:]), 10 * guest.scale)
+    wait_editor_status(guest, status, start)
     for line in rest:
         spec, shown = (part.strip() for part in line.split("→"))
         keys = keys_of(spec)
@@ -141,37 +174,52 @@ def run_edit(guest, lines, seen):
             continue
         mark = len(guest.text)
         guest.conn.sendall(keys)
-        guest.wait_for(f"editor status {shown!r} after {spec}",
-                       lambda t: shown in A.SCREEN_CONTROL.sub("", t[mark:]), 10 * guest.scale)
+        wait_editor_status(guest, shown, mark)
+
+
+def tour_blocks(doc_blocks):
+    tour = [(kind, commands(lines) if kind == "vish" else lines)
+            for kind, lines in doc_blocks if kind in ("boot", "vish", "edit")]
+    layout = tuple((kind, len(items)) for kind, items in tour)
+    A.expect(layout == TOUR_LAYOUT, f"incomplete walkthrough: expected {TOUR_LAYOUT}, got {layout}")
+    return tour
 
 
 def replay(args, doc_blocks, log):
+    tour = tour_blocks(doc_blocks)
     disk = Path(tempfile.mkdtemp(prefix="walkthrough-")) / "data.img"
     vbfs.mkfs(disk, 16)
-    guest, state, boots, typed = None, "off", 0, 0
+    guest, state, boots, typed, processes = None, "off", 0, 0, 0
     seen = set()
     try:
-        for kind, lines in doc_blocks:
+        for kind, items in tour:
             if kind == "boot":
-                if state == "off":
-                    guest = A.Guest(args.qemu, args.accel, args.kernel,
-                                    scale=1.0 if args.accel == "kvm" else 3.0, disk=disk)
-                    guest.start()
-                    A.boot(guest)
-                    state, boots = "on", boots + 1
-                    log(f"boot {boots}")
-                for line in lines:
-                    A.expect(line in guest.text, f"boot output lacks {line!r}")
+                A.expect(state == "off", "boot block requires the previous guest to be off")
+                if guest is not None:
+                    guest.stop()
+                processes += len(seen)
+                seen.clear()
+                guest = A.Guest(args.qemu, args.accel, args.kernel,
+                                scale=1.0 if args.accel == "kvm" else 3.0, disk=disk)
+                guest.start()
+                A.boot(guest)
+                state, boots = "on", boots + 1
+                log(f"boot {boots}")
+                boot_lines = guest.text.replace("\r", "").splitlines()
+                for line in items:
+                    A.expect(line in boot_lines, f"boot {boots} output lacks {line!r}")
             elif kind == "vish":
-                A.expect(state == "on", "a vish block before the guest booted")
-                for command, expected, statuses, interrupt in commands(lines):
+                for command, expected, statuses, interrupt in items:
+                    A.expect(state == "on", f"{command!r}: guest is off")
                     state = run_command(guest, command, expected, statuses, interrupt, seen, log)
                     typed += 1
             elif kind == "edit":
-                run_edit(guest, lines, seen)
+                A.expect(state == "on", "edit block requires a running guest")
+                run_edit(guest, items, seen)
                 typed += 1
         A.expect(state == "off", "the walkthrough must end with poweroff")
-        log(f"replayed {typed} commands over {boots} boots; {len(seen)} processes")
+        processes += len(seen)
+        log(f"replayed {typed} commands over {boots} boots; {processes} processes")
     finally:
         if guest is not None:
             guest.stop()
@@ -192,9 +240,9 @@ def console(args, text: str, log):
     if "-accel" in argv:
         argv[argv.index("-accel") + 1] = args.accel
     work = Path(tempfile.mkdtemp(prefix="walkthrough-console-"))
-    (work / "out" / "rc").mkdir(parents=True)
-    os.symlink(args.kernel.resolve(), work / "out" / "rc" / "vibix.elf")
-    vbfs.mkfs(work / "out" / "rc" / "data.img", 16)
+    (work / RC_OUT).mkdir(parents=True)
+    os.symlink(args.kernel.resolve(), work / RC_OUT / "vibix.elf")
+    vbfs.mkfs(work / RC_OUT / "data.img", 16)
     master, slave = pty.openpty()
     proc = subprocess.Popen(argv, cwd=work, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)

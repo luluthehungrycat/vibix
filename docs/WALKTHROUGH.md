@@ -36,8 +36,8 @@ VIBIX checkout whose siblings `../vibit`, `../vish` and `../gvibu` are clones of
 repositories:
 
 ```sh
-python3 integration/build.py --pinned --out out/rc
-python3 integration/vbfs.py mkfs out/rc/data.img --size-mib 16
+python3 integration/build.py --pinned --out integration/out/rc
+python3 integration/vbfs.py mkfs integration/out/rc/data.img --size-mib 16
 ```
 
 The first command builds the kernel and the initramfs from the exact revisions in
@@ -45,8 +45,8 @@ The first command builds the kernel and the initramfs from the exact revisions i
 
 ```sh
 qemu-system-x86_64 -accel kvm -m 512M -display none -no-reboot \
-    -kernel out/rc/vibix.elf \
-    -drive file=out/rc/data.img,format=raw,if=ide,index=0,media=disk \
+    -kernel integration/out/rc/vibix.elf \
+    -drive file=integration/out/rc/data.img,format=raw,if=ide,index=0,media=disk \
     -serial mon:stdio
 ```
 
@@ -175,10 +175,10 @@ line then shows the text on the right:
 
 ```edit
 vish$ edit /tmp/todo → /tmp/todo | line 1, col 1 | New file
-"buy milk", Enter, "call home" → /tmp/todo [modified] | line 2, col 10
+"buy milk", Enter, "call home" → /tmp/todo [modified] | line 2, col 10 | New file
 Ctrl-S → /tmp/todo | line 2, col 10 | Wrote 19 bytes
-Up, End, "!" → /tmp/todo [modified] | line 1, col 10
-Ctrl-Q → Unsaved: Ctrl-Q again to discard
+Up, End, "!" → /tmp/todo [modified] | line 1, col 10 | Wrote 19 bytes
+Ctrl-Q → /tmp/todo [modified] | line 1, col 10 | Unsaved: Ctrl-Q again to discard
 Ctrl-Q → vish$
 ```
 
@@ -229,9 +229,11 @@ vish$ poweroff
 vish: asking init to poweroff
 VIBIT: shell requested poweroff
 VIBIX: power off requested by PID 1
+[exit 250]
 ```
 
-QEMU exits by itself. Run the same `qemu-system-x86_64` command from part 0 again; the
+The shell asks for the power-off by exiting with status 250; VIBIT sees that and asks the
+kernel to switch the machine off. QEMU exits by itself. Run the same `qemu-system-x86_64` command from part 0 again; the
 boot line now counts the used blocks and inodes:
 
 ```boot
@@ -249,6 +251,7 @@ vish$ poweroff
 vish: asking init to poweroff
 VIBIT: shell requested poweroff
 VIBIX: power off requested by PID 1
+[exit 250]
 ```
 
 `/tmp` was empty again; `/data` kept the note until you removed it. That is the end of
@@ -263,13 +266,15 @@ and the known bugs.
 ## Checking this document
 
 ```sh
-python3 integration/build.py --pinned --out out/rc
-python3 integration/walkthrough.py --accel kvm --kernel out/rc/vibix.elf
+python3 integration/build.py --pinned --out integration/out/rc
+python3 integration/walkthrough.py --accel kvm --kernel integration/out/rc/vibix.elf
 ```
 
-`walkthrough.py` boots the kernel twice on a fresh disk, as in parts 0–6. It types every
-`vish$` line, compares the output and the `[exit …]` statuses with this file, drives the
-editor with the listed keys, and checks the boot lines. It also runs the
+`walkthrough.py` boots the kernel twice on a fresh disk, as in parts 0–6. It refuses a copy
+of this file that lacks any part of the tour, types every `vish$` line, compares the output
+and the `[exit …]` statuses with this file, drives the editor with the listed keys and
+compares the whole status line, checks each boot's lines against that boot, and checks
+that VIBIT reaps the shell with status 250 at each `poweroff`. It also runs the
 `qemu-system-x86_64` command of part 0 in a pseudo-terminal, and checks that it boots to
 the prompt, that Ctrl-C reaches VIBIX (status 130) instead of stopping QEMU, and that
 `poweroff` ends QEMU with status 0.
