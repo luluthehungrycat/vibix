@@ -173,13 +173,18 @@ class Image:
                 yield f"{prefix}/{name} {size}"
 
 
-def main():
+def parser() -> argparse.ArgumentParser:
+    """Command-line options; walkthrough.py parses the documented mkfs command with it."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("mkfs", "ls", "tree", "cat", "df", "check"))
     parser.add_argument("image", type=Path)
     parser.add_argument("path", nargs="?", default="/")
     parser.add_argument("--size-mib", type=int, default=16)
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = parser().parse_args()
     if args.command == "mkfs":
         mkfs(args.image, args.size_mib)
         return

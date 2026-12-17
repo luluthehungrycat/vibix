@@ -35,6 +35,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import acceptance as A  # noqa: E402  (Guest, boot, run_keys, poweroff, ...)
+import build  # noqa: E402  (its option parser)
 import vbfs  # noqa: E402
 
 DOC = HERE.parent / "docs" / "WALKTHROUGH.md"
@@ -245,24 +246,38 @@ def qemu_command(text: str):
 def setup_paths(text: str, argv) -> int:
     """Part 0's build output, disk image and QEMU command must name the same files.
 
-    Returns the disk size part 0 formats, in MiB: both boots use a disk of that size."""
+    Part 0's commands are parsed with the tools' own option parsers, so the checker sees
+    the values the tools will use (repeated options, `--opt=value`, defaults). Returns
+    the disk size part 0 formats, in MiB: both boots use a disk of that size."""
     part0 = [lines for kind, lines in blocks(text)
              if kind == "sh" and any("build.py" in l for l in lines)]
-    A.expect(bool(part0), "part 0 has no build.py command")
-    words = [w for l in part0[0] for w in shlex.split(l.rstrip("\\"))]
-    def after(flag):
-        # Exactly once: with a repeated option the tool and this check could read different ones.
-        A.expect(words.count(flag) == 1, f"part 0 must give {flag!r} exactly once, gives it {words.count(flag)} times")
-        return words[words.index(flag) + 1]
-    out, disk = Path(after("--out")), Path(after("mkfs"))
+    A.expect(len(part0) >= 1, "part 0 has no build.py command")
+    builds, disks = [], []
+    for line in part0[0]:
+        words = shlex.split(line.rstrip("\\"))
+        A.expect(len(words) >= 2 and words[0] == "python3", f"part 0: unexpected command {line!r}")
+        tool, rest = words[1], words[2:]
+        try:
+            if tool == "integration/build.py":
+                builds.append(build.parser().parse_args(rest))
+            elif tool == "integration/vbfs.py":
+                disks.append(vbfs.parser().parse_args(rest))
+            else:
+                raise A.Failure(f"part 0: unexpected command {line!r}")
+        except SystemExit:
+            raise A.Failure(f"part 0: the tool would reject {line!r}")
+    A.expect(len(builds) == 1 and builds[0].pinned, "part 0 must run build.py --pinned once")
+    A.expect(len(disks) == 1 and disks[0].command == "mkfs", "part 0 must run vbfs.py mkfs once")
+    out, disk, size = builds[0].out, disks[0].image, disks[0].size_mib
+    for flag in ("-kernel", "-drive"):
+        A.expect(argv.count(flag) == 1, f"the QEMU command must give {flag} exactly once")
     kernel = Path(argv[argv.index("-kernel") + 1])
     drive = dict(f.split("=", 1) for f in argv[argv.index("-drive") + 1].split(",") if "=" in f)
     A.expect(out == RC_OUT, f"part 0 builds into {out}, expected {RC_OUT}")
     A.expect(kernel == out / "vibix.elf", f"QEMU boots {kernel}, but part 0 builds {out / 'vibix.elf'}")
     A.expect(Path(drive.get("file", "")) == disk, f"QEMU uses disk {drive.get('file')}, but part 0 formats {disk}")
-    size = after("--size-mib")
-    A.expect(size.isdigit() and int(size) > 0, f"part 0 formats a disk of {size!r} MiB")
-    return int(size)
+    A.expect(size > 0, f"part 0 formats a disk of {size} MiB")
+    return size
 
 
 def console(args, text: str, disk_mib, log):

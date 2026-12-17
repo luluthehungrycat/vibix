@@ -49,6 +49,11 @@
   0's size (a 32 MiB part 0 fails at the boot-1 mount line).
 - Review round 5 on #29: the checker read the first of two `--size-mib` options, `vbfs.py`
   the last; part 0 must now give each option it reads exactly once.
+- Review round 6 on #29: counting option tokens missed `--size-mib=32` (and argparse
+  abbreviations such as `--size=32`). The checker now parses part 0's commands with the
+  tools' own option parsers (`build.parser()`, `vbfs.parser()`, split out of their `main`),
+  so it formats the disk the documented commands would make; QEMU's `-kernel` and `-drive`
+  must each appear once.
 - Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
 - RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
   same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that
