@@ -23,7 +23,21 @@
   to the prompt, Ctrl-C reaches VIBIX (status 130) and QEMU keeps running, `poweroff` ends
   QEMU with status 0. Negative controls: a wrong output line or a wrong exit status in a copy
   of the document fails (`--doc`).
+- Review round 1 (GPT-6.2 Sol) on #29 found three blockers, fixed: part 0 wrote to `out/rc`,
+  an untracked directory that made `build.py --pinned` refuse the checkout (now the ignored
+  `integration/out/rc`, also in the checker's console run); a relabelled or missing block was
+  skipped (the checker now requires the whole tour, `TOUR_LAYOUT`); boot lines were found
+  anywhere in the serial log, editor statuses as substrings, and a `poweroff` exit status was
+  not checked (now: whole lines of that boot, the whole settled status row, and the status
+  VIBIT reaps the shell with, 250, written `[exit 250]`). Negative controls, each failing for
+  its own reason: fence relabelled `text` with a wrong grep count, QEMU-only document, a shell
+  line expected in boot 2, `col 1` for `col 10`, `Wrote 19 byte`, an intermediate editor
+  state, `[exit 99]` and a missing `[exit 250]` at `poweroff`.
 - Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
+- RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
+  same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that
+  build (43 commands, 2 boots, console check); acceptance KVM + TCG PASS on that build, 488
+  external commands over 9 boots each. Earlier evidence, on the first draft:
 - RC evidence: two pinned builds byte-identical (`vibix.elf` 3a6a448e…, `initramfs.tar`
   5ab504ff…, the same bytes as the reviewed #28 pins); acceptance KVM + TCG PASS, 488
   external commands; walkthrough KVM + TCG PASS (43 commands, 2 boots, console check);
