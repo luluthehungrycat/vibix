@@ -114,8 +114,10 @@ def run_command(guest, command, expected, statuses, interrupt, seen, log):
         lines = guest.text[start:].replace("\r", "").splitlines()
         reaps = [int(m.group(1)) for line in lines if (m := SHELL_REAP.fullmatch(line))]
         A.expect(reaps == statuses, f"poweroff: VIBIT reaped VISH with {reaps}, expected {statuses}")
+        rest = iter(lines)
         for line in expected:
-            A.expect(line in lines, f"poweroff: {line!r} not printed")
+            A.expect(any(line == actual for actual in rest),
+                     f"poweroff: {line!r} not printed after the previous expected line")
         return "off"
     if interrupt:
         start = len(guest.text)
@@ -178,6 +180,10 @@ def run_edit(guest, lines, seen):
 
 
 def tour_blocks(doc_blocks):
+    for kind, lines in doc_blocks:
+        if kind not in ("vish", "edit") and any(l.startswith(A.PROMPT) for l in lines):
+            raise A.Failure(f"a ```{kind} block holds shell commands the checker would skip: "
+                            f"{next(l for l in lines if l.startswith(A.PROMPT))!r}")
     tour = [(kind, commands(lines) if kind == "vish" else lines)
             for kind, lines in doc_blocks if kind in ("boot", "vish", "edit")]
     layout = tuple((kind, len(items)) for kind, items in tour)
@@ -231,6 +237,21 @@ def qemu_command(text: str):
         if kind == "sh" and joined.startswith("qemu-system-x86_64"):
             return shlex.split(joined)
     raise A.Failure("no qemu-system-x86_64 command in the document")
+
+
+def setup_paths(text: str, argv):
+    """Part 0's build output, disk image and QEMU command must name the same files."""
+    words = [w for kind, lines in blocks(text) if kind == "sh"
+             for l in lines for w in shlex.split(l.rstrip("\\"))]
+    def after(flag):
+        A.expect(flag in words, f"part 0 has no {flag!r}")
+        return words[words.index(flag) + 1]
+    out, disk = Path(after("--out")), Path(after("mkfs"))
+    kernel = Path(argv[argv.index("-kernel") + 1])
+    drive = dict(f.split("=", 1) for f in argv[argv.index("-drive") + 1].split(",") if "=" in f)
+    A.expect(out == RC_OUT, f"part 0 builds into {out}, expected {RC_OUT}")
+    A.expect(kernel == out / "vibix.elf", f"QEMU boots {kernel}, but part 0 builds {out / 'vibix.elf'}")
+    A.expect(Path(drive.get("file", "")) == disk, f"QEMU uses disk {drive.get('file')}, but part 0 formats {disk}")
 
 
 def console(args, text: str, log):
@@ -294,6 +315,7 @@ def main() -> int:
     args = parser.parse_args()
     text = args.doc.read_text()
     try:
+        setup_paths(text, qemu_command(text))
         replay(args, blocks(text), print)
         console(args, text, print)
     except A.Failure as error:

@@ -33,6 +33,11 @@
   its own reason: fence relabelled `text` with a wrong grep count, QEMU-only document, a shell
   line expected in boot 2, `col 1` for `col 10`, `Wrote 19 byte`, an intermediate editor
   state, `[exit 99]` and a missing `[exit 250]` at `poweroff`.
+- Review round 2 on #29: a ```text block with shell commands (count-preserving swap) was
+  skipped, now refused; the `poweroff` lines were matched as a set, so one actual line could
+  satisfy two expected ones, now in order and line for line; part 0's `--out`, `mkfs` disk and
+  QEMU `-kernel`/`-drive` must name the same files. Records: gate 5 is an automated PASS, and
+  the human walkthrough sign-off that #14 requires is recorded as pending.
 - Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
 - RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
   same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that
