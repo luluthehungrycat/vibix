@@ -251,7 +251,8 @@ def setup_paths(text: str, argv) -> int:
     A.expect(bool(part0), "part 0 has no build.py command")
     words = [w for l in part0[0] for w in shlex.split(l.rstrip("\\"))]
     def after(flag):
-        A.expect(flag in words, f"part 0 has no {flag!r}")
+        # Exactly once: with a repeated option the tool and this check could read different ones.
+        A.expect(words.count(flag) == 1, f"part 0 must give {flag!r} exactly once, gives it {words.count(flag)} times")
         return words[words.index(flag) + 1]
     out, disk = Path(after("--out")), Path(after("mkfs"))
     kernel = Path(argv[argv.index("-kernel") + 1])
