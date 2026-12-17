@@ -228,6 +228,7 @@ note
 vish$ poweroff
 vish: asking init to poweroff
 VIBIT: shell requested poweroff
+VIBIT: poweroff
 VIBIX: power off requested by PID 1
 [exit 250]
 ```
@@ -250,6 +251,7 @@ vish$ rmdir /data/docs
 vish$ poweroff
 vish: asking init to poweroff
 VIBIT: shell requested poweroff
+VIBIT: poweroff
 VIBIX: power off requested by PID 1
 [exit 250]
 ```

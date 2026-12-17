@@ -38,7 +38,7 @@ import acceptance as A  # noqa: E402  (Guest, boot, run_keys, poweroff, ...)
 import vbfs  # noqa: E402
 
 DOC = HERE.parent / "docs" / "WALKTHROUGH.md"
-FENCE = re.compile(r"^```(\w+)\n(.*?)^```", re.S | re.M)
+FENCE = re.compile(r"^```([^\n`]*)\n(.*?)^```", re.S | re.M)
 EXIT_MARK = re.compile(r"^\[exit((?: \d+)+)\]$")
 EDITOR_STATUS = re.compile(r"\x1b\[25;1H\x1b\[7m([^\x1b\r\n]*)\x1b\[m")
 SHELL_REAP = re.compile(r"VIBIT: reaped child \d+ status (\d+)")
@@ -60,7 +60,8 @@ KEYS = {
 
 
 def blocks(text: str):
-    return [(kind, body.splitlines()) for kind, body in FENCE.findall(text)]
+    """(label, lines) of every fenced block; an unlabelled fence has label ""."""
+    return [(info.strip(), body.splitlines()) for info, body in FENCE.findall(text)]
 
 
 def keys_of(spec: str) -> bytes:
@@ -111,13 +112,15 @@ def run_command(guest, command, expected, statuses, interrupt, seen, log):
     if command == "poweroff":
         start = len(guest.text)
         A.poweroff(guest, log, seen)
-        lines = guest.text[start:].replace("\r", "").splitlines()
+        segment = guest.text[start:]
+        lines = segment.replace("\r", "").splitlines()
         reaps = [int(m.group(1)) for line in lines if (m := SHELL_REAP.fullmatch(line))]
         A.expect(reaps == statuses, f"poweroff: VIBIT reaped VISH with {reaps}, expected {statuses}")
-        rest = iter(lines)
-        for line in expected:
-            A.expect(any(line == actual for actual in rest),
-                     f"poweroff: {line!r} not printed after the previous expected line")
+        # The whole transcript, in order: kernel lifecycle lines are left out as in every
+        # block, and VIBIT's reap line is the block's [exit N].
+        shown = [l for l in A.output_lines(segment)
+                 if l.strip() != command and l != A.PROMPT + command and not SHELL_REAP.fullmatch(l)]
+        A.expect(shown == expected, f"poweroff: expected {expected!r}, got {shown!r}")
         return "off"
     if interrupt:
         start = len(guest.text)
@@ -182,7 +185,7 @@ def run_edit(guest, lines, seen):
 def tour_blocks(doc_blocks):
     for kind, lines in doc_blocks:
         if kind not in ("vish", "edit") and any(l.startswith(A.PROMPT) for l in lines):
-            raise A.Failure(f"a ```{kind} block holds shell commands the checker would skip: "
+            raise A.Failure(f"a ```{kind or '(unlabelled)'} block holds shell commands the checker would skip: "
                             f"{next(l for l in lines if l.startswith(A.PROMPT))!r}")
     tour = [(kind, commands(lines) if kind == "vish" else lines)
             for kind, lines in doc_blocks if kind in ("boot", "vish", "edit")]
@@ -241,8 +244,10 @@ def qemu_command(text: str):
 
 def setup_paths(text: str, argv):
     """Part 0's build output, disk image and QEMU command must name the same files."""
-    words = [w for kind, lines in blocks(text) if kind == "sh"
-             for l in lines for w in shlex.split(l.rstrip("\\"))]
+    part0 = [lines for kind, lines in blocks(text)
+             if kind == "sh" and any("build.py" in l for l in lines)]
+    A.expect(bool(part0), "part 0 has no build.py command")
+    words = [w for l in part0[0] for w in shlex.split(l.rstrip("\\"))]
     def after(flag):
         A.expect(flag in words, f"part 0 has no {flag!r}")
         return words[words.index(flag) + 1]

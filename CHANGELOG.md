@@ -38,6 +38,12 @@
   satisfy two expected ones, now in order and line for line; part 0's `--out`, `mkfs` disk and
   QEMU `-kernel`/`-drive` must name the same files. Records: gate 5 is an automated PASS, and
   the human walkthrough sign-off that #14 requires is recorded as pending.
+- Review round 3 on #29: unlabelled fences and labels such as `shell-session` were not read,
+  so a swap into them still skipped the pipelines; every fence is now read. The `poweroff`
+  lines were an ordered subsequence, so a dropped line passed; the whole transcript is now
+  compared (kernel lifecycle lines left out as everywhere, VIBIT's reap line being the
+  `[exit 250]`), which also put the missing `VIBIT: poweroff` line into the document. Part 0's
+  paths are read from part 0's own block, not from a later example.
 - Pins moved to the merged mains: vish 61ded98 (vish#7), gvibu a153926 (gvibu#13).
 - RC evidence at the review-round-1 fix: part 0 run as written from a clean checkout gives the
   same `vibix.elf` 3a6a448e… and `initramfs.tar` 5ab504ff…; walkthrough KVM + TCG PASS on that
